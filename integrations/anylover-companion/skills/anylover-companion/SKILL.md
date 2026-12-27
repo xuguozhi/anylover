@@ -26,6 +26,8 @@ is available, explain that shared memory is unavailable and continue honestly.
 
 For zero-tool-call startup context, use `anylover export --target {agents-md,claude-memory,openclaw} --scope <scope> --output <path>` to project a marker-managed block into host memory files, and see `integrations/hooks/` for optional `SessionStart`, `PreCompact`, and sync hook templates.
 
+For **Meta Muse** (iOS/Android/Desktop/Web/WhatsApp/AI Glasses/Muse Charm) and **Muse Code CLI** (`muse`), see `integrations/muse/`. Cloud-hosted agents such as Consumer Meta Muse connect over Streamable HTTP MCP (`POST /mcp`) with a Bearer token stored in the host's secure credentials store, using `source_surface="meta-muse"` (and always `scope="group"` on Muse Network multi-agent threads); Muse Code uses `source_surface="muse-code"`.
+
 ## Match the user's language
 
 - Reply in the language of the user's current message by default. If the user mixes languages, follow the dominant language or the language requested for the answer.
@@ -60,7 +62,7 @@ Store one concise, self-contained memory only when it is likely to matter later.
 - Use `consent_basis=routine` only for a clearly durable, ordinary preference that the user reasonably expects a companion to retain.
 - Use `consent_basis=inferred` sparingly and never for boundaries, health, sexuality, finances, precise location, legal matters, or other sensitive material. When proposing an inferred or unconfirmed memory, stage it via `anylover_propose_memory` (or CLI `anylover propose`) instead of silently persisting it with `anylover_remember`.
 - Set `scope` to isolate memories across surfaces: `personal` (default, private 1:1 context), `work`, `coding`, `group` (shared channels), or `global` (only for explicitly shared cross-surface facts). Never leak `personal` memories into `group` contexts.
-- Set `source_surface` to the real product, such as `codex`, `chatgpt`, `claude-code`, `workbuddy`, or `mobile`.
+- Set `source_surface` to the real product, such as `codex`, `chatgpt`, `claude-code`, `workbuddy`, `meta-muse`, `muse-code`, or `mobile`.
 
 Never store passwords, API keys, authentication tokens, private keys, cookies, raw tool traces, or full transcripts. The server rejects `secret` memory. Ask before storing sensitive information; accept refusal without pressure.
 

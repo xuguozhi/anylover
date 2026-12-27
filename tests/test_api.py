@@ -280,6 +280,292 @@ class APITest(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=5)
 
+    def test_streamable_http_mcp(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            service, server, thread, port = self._start_server(tempdir, api_token="mcp-tok")
+            auth = {"Authorization": "Bearer mcp-tok"}
+            service.remember(
+                content="Never fabricate fake metrics",
+                kind="boundary",
+                consent_basis="explicit",
+                source_surface="muse-code",
+            )
+            service.remember(
+                content="Enjoys oolong tea at night",
+                kind="preference",
+                consent_basis="explicit",
+                source_surface="meta-muse",
+            )
+
+            def rpc(
+                conn: http.client.HTTPConnection,
+                payload: dict[str, object] | bytes,
+                *,
+                headers: dict[str, str] | None = None,
+            ) -> tuple[int, http.client.HTTPMessage, bytes]:
+                raw = (
+                    payload
+                    if isinstance(payload, bytes)
+                    else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                )
+                req_headers = {
+                    **auth,
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(raw)),
+                }
+                if headers is not None:
+                    req_headers = headers
+                conn.request("POST", "/mcp", body=raw, headers=req_headers)
+                resp = conn.getresponse()
+                return resp.status, resp.headers, resp.read()
+
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+
+                # GET /mcp -> 405 with Allow: POST, DELETE
+                conn.request("GET", "/mcp", headers=auth)
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 405)
+                self.assertEqual(resp.headers.get("Allow"), "POST, DELETE")
+                self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+
+                # initialize
+                status, headers, raw = rpc(
+                    conn,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26"},
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get("Cache-Control"), "no-store")
+                self.assertIn("application/json", headers.get("Content-Type", ""))
+                init = json.loads(raw)
+                self.assertEqual(init["result"]["serverInfo"]["name"], "anylover")
+                self.assertIn("resources", init["result"]["capabilities"])
+
+                # notifications/initialized -> 202 empty body
+                status, headers, raw = rpc(
+                    conn, {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                )
+                self.assertEqual(status, 202)
+                self.assertEqual(raw, b"")
+                self.assertEqual(headers.get("Content-Length"), "0")
+                self.assertEqual(headers.get("Cache-Control"), "no-store")
+
+                # tools/list
+                status, _, raw = rpc(conn, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                self.assertEqual(status, 200)
+                tool_names = [t["name"] for t in json.loads(raw)["result"]["tools"]]
+                self.assertIn("anylover_get_context", tool_names)
+                self.assertIn("anylover_propose_memory", tool_names)
+
+                # resources/list
+                status, _, raw = rpc(
+                    conn, {"jsonrpc": "2.0", "id": 3, "method": "resources/list"}
+                )
+                self.assertEqual(status, 200)
+                uris = [r["uri"] for r in json.loads(raw)["result"]["resources"]]
+                self.assertIn("anylover://companion", uris)
+                self.assertIn("anylover://boundaries", uris)
+
+                # resources/read: companion
+                status, _, raw = rpc(
+                    conn,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "resources/read",
+                        "params": {"uri": "anylover://companion"},
+                    },
+                )
+                self.assertEqual(status, 200)
+                comp_content = json.loads(raw)["result"]["contents"][0]
+                self.assertEqual(comp_content["mimeType"], "application/json")
+                self.assertIn("display_name", json.loads(comp_content["text"]))
+
+                # resources/read: boundaries
+                status, _, raw = rpc(
+                    conn,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "resources/read",
+                        "params": {"uri": "anylover://boundaries"},
+                    },
+                )
+                self.assertEqual(status, 200)
+                bound_content = json.loads(raw)["result"]["contents"][0]
+                self.assertEqual(bound_content["mimeType"], "text/markdown")
+                self.assertIn("Never fabricate fake metrics", bound_content["text"])
+
+                # tools/call: anylover_propose_memory
+                status, _, raw = rpc(
+                    conn,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "anylover_propose_memory",
+                            "arguments": {
+                                "content": "Likes quiet rain walks",
+                                "kind": "preference",
+                                "source_surface": "meta-muse",
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(status, 200)
+                prop_res = json.loads(raw)["result"]
+                self.assertFalse(prop_res["isError"])
+                self.assertEqual(prop_res["structuredContent"]["memory"]["status"], "pending")
+
+                # tools/call: anylover_get_context must keep access_count == 0
+                status, _, raw = rpc(
+                    conn,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "anylover_get_context",
+                            "arguments": {"query": "oolong"},
+                        },
+                    },
+                )
+                self.assertEqual(status, 200)
+                ctx_res = json.loads(raw)["result"]
+                self.assertFalse(ctx_res["isError"])
+                self.assertIn("oolong tea", ctx_res["structuredContent"]["prompt"])
+                self.assertNotIn("quiet rain walks", ctx_res["structuredContent"]["prompt"])
+                for mem in service.list_memories():
+                    self.assertEqual(mem.access_count, 0)
+
+                # Invalid JSON -> 400 with JSON-RPC -32700
+                status, _, raw = rpc(conn, b"{not json")
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(raw)["error"]["code"], -32700)
+
+                # Non-object JSON -> 400 with JSON-RPC -32600
+                status, _, raw = rpc(conn, b"[1,2,3]")
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(raw)["error"]["code"], -32600)
+
+                # DELETE /mcp -> 204 No Content
+                conn.request("DELETE", "/mcp", headers=auth)
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(resp.status, 204)
+                self.assertEqual(body, b"")
+                self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+
+                # Oversized POST /mcp -> 400 (uses fresh connection since server closes)
+                status, _, raw = rpc(
+                    conn,
+                    b"{}",
+                    headers={
+                        **auth,
+                        "Content-Type": "application/json",
+                        "Content-Length": str(1_000_001),
+                    },
+                )
+                self.assertEqual(status, 400)
+                self.assertIn("invalid request size", json.loads(raw)["error"])
+
+                conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    def test_streamable_http_mcp_auth_and_loopback(self) -> None:
+        # With api_token set: missing/wrong token -> 401 on GET/POST/DELETE /mcp.
+        with tempfile.TemporaryDirectory() as tempdir:
+            _service, server, thread, port = self._start_server(tempdir, api_token="secret")
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+                for method, headers in [
+                    ("GET", {}),
+                    ("GET", {"Authorization": "Bearer wrong"}),
+                    ("POST", {"Content-Length": str(len(body))}),
+                    (
+                        "POST",
+                        {
+                            "Authorization": "Bearer wrong",
+                            "Content-Length": str(len(body)),
+                        },
+                    ),
+                    ("DELETE", {}),
+                ]:
+                    with self.subTest(method=method, headers=headers):
+                        conn.request(
+                            method,
+                            "/mcp",
+                            body=body if method == "POST" else None,
+                            headers=headers,
+                        )
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 401)
+                conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+        # Without api_token (loopback mode): non-loopback Host/Origin -> 403.
+        with tempfile.TemporaryDirectory() as tempdir:
+            _service, server, thread, port = self._start_server(tempdir, api_token=None)
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+                for extra in [
+                    {"Host": "evil.example"},
+                    {"Origin": "https://evil.example"},
+                    {"Origin": "null"},
+                ]:
+                    with self.subTest(extra=extra):
+                        conn.request(
+                            "POST",
+                            "/mcp",
+                            body=body,
+                            headers={
+                                "Content-Type": "application/json",
+                                "Content-Length": str(len(body)),
+                                **extra,
+                            },
+                        )
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 403)
+
+                # Valid loopback request succeeds.
+                conn.request(
+                    "POST",
+                    "/mcp",
+                    body=body,
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(body)),
+                    },
+                )
+                resp = conn.getresponse()
+                data = json.loads(resp.read())
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(data["result"], {})
+                conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
