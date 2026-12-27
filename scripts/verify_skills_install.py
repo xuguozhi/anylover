@@ -59,22 +59,29 @@ def main() -> None:
             "--copy", "--yes",
         )
         print(installation, flush=True)
+        universal = sandbox / ".agents/skills/anylover-companion"
+        legacy_windsurf = sandbox / ".codeium/windsurf/skills/anylover-companion"
         installed = [
-            # Skills CLI places universal agents (including Cursor and Codex)
-            # in this shared root rather than duplicating their native folders.
-            sandbox / ".agents/skills/anylover-companion",
+            # Skills CLI places universal agents (including Codex, Cursor, and
+            # newer Windsurf releases) in this shared root rather than
+            # duplicating their native folders.
+            universal,
             sandbox / ".claude/skills/anylover-companion",
-            sandbox / ".codeium/windsurf/skills/anylover-companion",
             sandbox / ".openclaw/skills/anylover-companion",
             sandbox / ".codebuddy/skills/anylover-companion",
         ]
+        # Older Skills CLI releases install Windsurf to its native path instead
+        # of the shared universal root.
+        windsurf_skill = legacy_windsurf if legacy_windsurf.exists() else universal
+        if legacy_windsurf.exists():
+            installed.append(legacy_windsurf)
         for skill in installed:
             for relative in ("SKILL.md", "scripts/setup.sh", "references/cli.md"):
                 assert (skill / relative).is_file(), f"Missing {skill / relative}"
         print(f"Skills CLI install: OK ({len(AGENTS)} agent targets)", flush=True)
 
         # Install from the copied Skill, outside the repository checkout.
-        run("bash", str(installed[2] / "scripts/setup.sh"), "--source", str(ROOT))
+        run("bash", str(windsurf_skill / "scripts/setup.sh"), "--source", str(ROOT))
         cli = str(sandbox / "runtime/venv/bin/anylover")
         profile = json.loads(run(cli, "init", "--name", "Portable Any", "--persona", "Keep me"))
         memory = json.loads(run(
