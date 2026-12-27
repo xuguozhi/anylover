@@ -19,7 +19,7 @@ from anylover.models import (
 )
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def utcnow() -> str:
@@ -95,7 +95,8 @@ class Database:
                     access_count INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'active',
                     supersedes_id TEXT REFERENCES memories(id),
-                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    scope TEXT NOT NULL DEFAULT 'personal'
                 );
 
                 CREATE INDEX IF NOT EXISTS memories_scope_idx
@@ -114,6 +115,20 @@ class Database:
                     created_at TEXT NOT NULL,
                     detail_json TEXT NOT NULL DEFAULT '{}'
                 );
+                """
+            )
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            if "scope" not in columns:
+                connection.execute(
+                    "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'personal'"
+                )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS memories_user_scope_idx
+                ON memories(companion_id, user_id, status, scope)
                 """
             )
             connection.execute(
@@ -231,54 +246,115 @@ class Database:
         source_session_id: str | None,
         supersedes_id: str | None,
         metadata: dict[str, Any] | None,
+        scope: str = "personal",
+        status: str = "active",
     ) -> tuple[MemoryRecord, bool]:
+        if status not in {"active", "pending"}:
+            raise ValueError(f"unsupported initial memory status: {status!r}")
         memory_id = str(uuid.uuid4())
         now = utcnow()
         with self.connect() as connection:
-            existing = connection.execute(
-                """
-                SELECT * FROM memories
-                WHERE companion_id = ? AND user_id = ? AND kind = ?
-                  AND normalized_content = ? AND status = 'active'
-                """,
-                (companion_id, user_id, kind.value, normalized_content),
-            ).fetchone()
-            if existing:
-                connection.execute(
+            if status == "active":
+                existing = connection.execute(
                     """
-                    UPDATE memories
-                    SET importance = MAX(importance, ?), updated_at = ?,
-                        source_surface = ?, source_session_id = COALESCE(?, source_session_id)
-                    WHERE id = ?
+                    SELECT * FROM memories
+                    WHERE companion_id = ? AND user_id = ? AND kind = ?
+                      AND normalized_content = ? AND status = 'active'
                     """,
-                    (importance, now, source_surface, source_session_id, existing["id"]),
-                )
-                row = connection.execute(
-                    "SELECT * FROM memories WHERE id = ?", (existing["id"],)
+                    (companion_id, user_id, kind.value, normalized_content),
                 ).fetchone()
-                self._audit(
-                    connection,
-                    action="memory.deduplicate",
-                    actor=source_surface,
-                    target_type="memory",
-                    target_id=existing["id"],
-                )
-                return _memory_from_row(row), True
+                if existing:
+                    connection.execute(
+                        """
+                        UPDATE memories
+                        SET importance = MAX(importance, ?), updated_at = ?,
+                            source_surface = ?, source_session_id = COALESCE(?, source_session_id)
+                        WHERE id = ?
+                        """,
+                        (importance, now, source_surface, source_session_id, existing["id"]),
+                    )
+                    row = connection.execute(
+                        "SELECT * FROM memories WHERE id = ?", (existing["id"],)
+                    ).fetchone()
+                    self._audit(
+                        connection,
+                        action="memory.deduplicate",
+                        actor=source_surface,
+                        target_type="memory",
+                        target_id=existing["id"],
+                    )
+                    return _memory_from_row(row), True
+            else:
+                existing = connection.execute(
+                    """
+                    SELECT * FROM memories
+                    WHERE companion_id = ? AND user_id = ? AND kind = ?
+                      AND normalized_content = ? AND status IN ('active', 'pending')
+                    ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END
+                    LIMIT 1
+                    """,
+                    (companion_id, user_id, kind.value, normalized_content),
+                ).fetchone()
+                if existing:
+                    if existing["status"] == "pending":
+                        connection.execute(
+                            """
+                            UPDATE memories
+                            SET importance = MAX(importance, ?), updated_at = ?,
+                                source_surface = ?, source_session_id = COALESCE(?, source_session_id)
+                            WHERE id = ?
+                            """,
+                            (
+                                importance,
+                                now,
+                                source_surface,
+                                source_session_id,
+                                existing["id"],
+                            ),
+                        )
+                        existing = connection.execute(
+                            "SELECT * FROM memories WHERE id = ?", (existing["id"],)
+                        ).fetchone()
+                    self._audit(
+                        connection,
+                        action="memory.deduplicate",
+                        actor=source_surface,
+                        target_type="memory",
+                        target_id=existing["id"],
+                        detail={"status": existing["status"], "proposed": True},
+                    )
+                    return _memory_from_row(existing), True
 
             if supersedes_id:
-                connection.execute(
-                    "UPDATE memories SET status = 'superseded', updated_at = ? "
-                    "WHERE id = ? AND companion_id = ? AND user_id = ?",
-                    (now, supersedes_id, companion_id, user_id),
-                )
+                superseded_row = connection.execute(
+                    """
+                    SELECT id, status FROM memories
+                    WHERE id = ? AND companion_id = ? AND user_id = ?
+                    """,
+                    (supersedes_id, companion_id, user_id),
+                ).fetchone()
+                if not superseded_row:
+                    raise ValueError(
+                        f"supersedes_id not found for this companion/user: {supersedes_id}"
+                    )
+                if superseded_row["status"] != "active":
+                    raise ValueError(
+                        f"supersedes_id must reference an active memory, got status={superseded_row['status']!r}"
+                    )
+                if status == "active":
+                    connection.execute(
+                        "UPDATE memories SET status = 'superseded', updated_at = ? "
+                        "WHERE id = ? AND companion_id = ? AND user_id = ?",
+                        (now, supersedes_id, companion_id, user_id),
+                    )
             connection.execute(
                 """
                 INSERT INTO memories(
                     id, companion_id, user_id, kind, content, normalized_content,
                     importance, sensitivity, consent_basis, source_surface,
-                    source_session_id, created_at, updated_at, supersedes_id,
-                    metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_session_id, created_at, updated_at, status,
+                    supersedes_id, metadata_json, scope
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     memory_id,
@@ -294,8 +370,10 @@ class Database:
                     source_session_id,
                     now,
                     now,
+                    status,
                     supersedes_id,
                     json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True),
+                    scope,
                 ),
             )
             row = connection.execute(
@@ -303,11 +381,15 @@ class Database:
             ).fetchone()
             self._audit(
                 connection,
-                action="memory.create",
+                action="memory.create" if status == "active" else "memory.propose",
                 actor=source_surface,
                 target_type="memory",
                 target_id=memory_id,
-                detail={"kind": kind.value, "consent_basis": consent_basis.value},
+                detail={
+                    "kind": kind.value,
+                    "consent_basis": consent_basis.value,
+                    "scope": scope,
+                },
             )
         return _memory_from_row(row), False
 
@@ -318,18 +400,219 @@ class Database:
         user_id: str,
         limit: int = 100,
         include_deleted: bool = False,
+        scope: str | None = None,
     ) -> list[MemoryRecord]:
         status_clause = "" if include_deleted else "AND status = 'active'"
+        params: list[Any] = [companion_id, user_id]
+        scope_clause = ""
+        if scope is not None:
+            scope_clause = "AND scope IN (?, 'global')"
+            params.append(scope)
+        params.append(limit)
         with self.connect() as connection:
             rows = connection.execute(
                 f"""
                 SELECT * FROM memories
-                WHERE companion_id = ? AND user_id = ? {status_clause}
+                WHERE companion_id = ? AND user_id = ? {status_clause} {scope_clause}
                 ORDER BY updated_at DESC LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [_memory_from_row(row) for row in rows]
+
+    def list_memories_for_context(
+        self,
+        *,
+        companion_id: str,
+        user_id: str,
+        scope: str | None = None,
+    ) -> list[MemoryRecord]:
+        with self.connect() as connection:
+            boundary_rows = connection.execute(
+                """
+                SELECT * FROM memories
+                WHERE companion_id = ? AND user_id = ?
+                  AND status = 'active' AND kind = ?
+                ORDER BY updated_at DESC
+                """,
+                (companion_id, user_id, MemoryKind.BOUNDARY.value),
+            ).fetchall()
+            if scope is None:
+                other_rows = connection.execute(
+                    """
+                    SELECT * FROM memories
+                    WHERE companion_id = ? AND user_id = ?
+                      AND status = 'active' AND kind != ?
+                    ORDER BY updated_at DESC
+                    """,
+                    (companion_id, user_id, MemoryKind.BOUNDARY.value),
+                ).fetchall()
+            else:
+                other_rows = connection.execute(
+                    """
+                    SELECT * FROM memories
+                    WHERE companion_id = ? AND user_id = ?
+                      AND status = 'active' AND kind != ?
+                      AND scope IN (?, 'global')
+                    ORDER BY updated_at DESC
+                    """,
+                    (companion_id, user_id, MemoryKind.BOUNDARY.value, scope),
+                ).fetchall()
+        return [_memory_from_row(row) for row in boundary_rows] + [
+            _memory_from_row(row) for row in other_rows
+        ]
+
+    def list_pending(
+        self,
+        *,
+        companion_id: str,
+        user_id: str,
+        limit: int = 100,
+    ) -> list[MemoryRecord]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM memories
+                WHERE companion_id = ? AND user_id = ? AND status = 'pending'
+                ORDER BY created_at DESC LIMIT ?
                 """,
                 (companion_id, user_id, limit),
             ).fetchall()
         return [_memory_from_row(row) for row in rows]
+
+    def approve_memory(
+        self,
+        *,
+        memory_id: str,
+        companion_id: str,
+        user_id: str,
+        actor: str,
+        consent_basis: ConsentBasis,
+        policy_validator: Any = None,
+    ) -> MemoryRecord:
+        now = utcnow()
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM memories
+                WHERE id = ? AND companion_id = ? AND user_id = ?
+                """,
+                (memory_id, companion_id, user_id),
+            ).fetchone()
+            if not row:
+                raise ValueError(f"pending memory not found: {memory_id}")
+            if row["status"] != "pending":
+                raise ValueError(
+                    f"memory is not pending: {memory_id} (status={row['status']!r})"
+                )
+            kind = MemoryKind(row["kind"])
+            sensitivity = Sensitivity(row["sensitivity"])
+            if policy_validator is not None:
+                policy_validator(kind, sensitivity, consent_basis, row["content"])
+
+            existing = connection.execute(
+                """
+                SELECT * FROM memories
+                WHERE companion_id = ? AND user_id = ? AND kind = ?
+                  AND normalized_content = ? AND status = 'active'
+                """,
+                (companion_id, user_id, row["kind"], row["normalized_content"]),
+            ).fetchone()
+            if existing:
+                connection.execute(
+                    """
+                    UPDATE memories
+                    SET status = 'superseded', updated_at = ?
+                    WHERE id = ? AND companion_id = ? AND user_id = ?
+                    """,
+                    (now, memory_id, companion_id, user_id),
+                )
+                self._audit(
+                    connection,
+                    action="memory.approve",
+                    actor=actor,
+                    target_type="memory",
+                    target_id=memory_id,
+                    detail={"deduplicated": True, "active_id": existing["id"]},
+                )
+                return _memory_from_row(existing)
+
+            supersedes_id = row["supersedes_id"]
+            if supersedes_id:
+                superseded_row = connection.execute(
+                    """
+                    SELECT id FROM memories
+                    WHERE id = ? AND companion_id = ? AND user_id = ?
+                      AND status = 'active'
+                    """,
+                    (supersedes_id, companion_id, user_id),
+                ).fetchone()
+                if superseded_row:
+                    connection.execute(
+                        """
+                        UPDATE memories
+                        SET status = 'superseded', updated_at = ?
+                        WHERE id = ? AND companion_id = ? AND user_id = ?
+                        """,
+                        (now, supersedes_id, companion_id, user_id),
+                    )
+
+            connection.execute(
+                """
+                UPDATE memories
+                SET status = 'active', consent_basis = ?, updated_at = ?
+                WHERE id = ? AND companion_id = ? AND user_id = ?
+                  AND status = 'pending'
+                """,
+                (consent_basis.value, now, memory_id, companion_id, user_id),
+            )
+            updated = connection.execute(
+                "SELECT * FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+            self._audit(
+                connection,
+                action="memory.approve",
+                actor=actor,
+                target_type="memory",
+                target_id=memory_id,
+                detail={
+                    "kind": row["kind"],
+                    "consent_basis": consent_basis.value,
+                    "scope": row["scope"],
+                },
+            )
+        return _memory_from_row(updated)
+
+    def reject_memory(
+        self,
+        *,
+        memory_id: str,
+        companion_id: str,
+        user_id: str,
+        actor: str,
+    ) -> bool:
+        now = utcnow()
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE memories
+                SET status = 'deleted', content = '[rejected by user]',
+                    normalized_content = ?, metadata_json = '{}', updated_at = ?
+                WHERE id = ? AND companion_id = ? AND user_id = ?
+                  AND status = 'pending'
+                """,
+                (f"rejected:{memory_id}", now, memory_id, companion_id, user_id),
+            )
+            changed = cursor.rowcount > 0
+            if changed:
+                self._audit(
+                    connection,
+                    action="memory.reject",
+                    actor=actor,
+                    target_type="memory",
+                    target_id=memory_id,
+                )
+        return changed
 
     def forget_memory(
         self,
@@ -435,4 +718,5 @@ def _memory_from_row(row: sqlite3.Row) -> MemoryRecord:
         status=row["status"],
         supersedes_id=row["supersedes_id"],
         metadata=json.loads(row["metadata_json"] or "{}"),
+        scope=row["scope"],
     )

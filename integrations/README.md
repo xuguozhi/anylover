@@ -73,6 +73,27 @@ bash install.sh --dry-run --agent all
 
 现有同名 MCP 配置需要人工确认后才能替换。一键安装器只在显式传入 `--force-agent-config` 时执行替换，并在修改 WorkBuddy JSON 前创建备份。
 
+## 生命周期 Hooks、文件投影与作用域隔离
+
+除了被动依赖 Skill 调用工具读取记忆，还可以通过确定性生命周期 Hook 和文件投影降低遗漏、减少工具调用开销：
+
+- **文件投影（`anylover export`）**：把伴侣身份、安全约定、边界与精选记忆导出为带标记块（`<!-- anylover:start -->` ... `<!-- anylover:end -->`）的 Markdown，保留标记块外原有内容：
+  ```bash
+  anylover export --target agents-md --scope coding --output ~/.codex/AGENTS.md
+  anylover export --target claude-memory --scope personal --output ~/.claude/MEMORY.md
+  anylover export --target openclaw --scope personal --output ~/.openclaw/MEMORY.md
+  ```
+- **作用域隔离（`scope`）**：支持 `personal`、`work`、`coding`、`group`、`global`。请按场景隔离读写，切勿把 `personal` 记忆导出或混入 `group` 群聊工作区。
+- **记忆确认队列**：对于推断出的候选记忆，优先写入待审队列而非静默落库：
+  ```bash
+  anylover propose --scope coding --kind preference --surface claude-code -- '偏好简洁的 pytest 输出'
+  anylover pending
+  anylover approve <memory_id>
+  anylover reject <memory_id>
+  ```
+  MCP 侧对应 `anylover_propose_memory` 与 `anylover_list_pending`。
+- **现成模板**：见 [`hooks/`](hooks/README.md)，包含 Claude Code 的 `SessionStart` / `PreCompact` 示例（`anylover` 未安装时静默退出 `0`，不阻塞会话）、Codex `sync_agents_md.sh` 与 OpenClaw `sync_soul.sh`。
+
 ## ChatGPT Web
 
 不要尝试让 ChatGPT Web 连接电脑上的 STDIO 进程。它需要 M2 的远程 Streamable HTTP MCP gateway 和插件部署；当前仓库只提供本地运行时、插件骨架与远程 HTTP API 契约。

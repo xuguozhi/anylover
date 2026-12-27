@@ -15,6 +15,19 @@ from pathlib import Path
 
 
 MAGIC = b"ANYLOVER-BACKUP\x00\x01\n"
+MIN_SCRYPT_N = 1 << 14  # 16384
+MAX_SCRYPT_N = 1 << 20  # 1048576
+MIN_SCRYPT_R = 1
+MAX_SCRYPT_R = 32
+MIN_SCRYPT_P = 1
+MAX_SCRYPT_P = 16
+MAX_SCRYPT_MEM_BYTES = 256 * 1024 * 1024  # 256 MiB
+SALT_BYTES = 16
+NONCE_BYTES = 12
+GCM_TAG_BYTES = 16
+MAX_HEADER_BYTES = 64 * 1024
+MAX_CIPHERTEXT_BYTES = 256 * 1024 * 1024
+MAX_BUNDLE_BYTES = len(MAGIC) + MAX_HEADER_BYTES + 1 + MAX_CIPHERTEXT_BYTES
 
 
 class BackupError(RuntimeError):
@@ -43,8 +56,8 @@ def create_encrypted_backup(
             target.close()
             source.close()
         payload = snapshot_path.read_bytes()
-        salt = os.urandom(16)
-        nonce = os.urandom(12)
+        salt = os.urandom(SALT_BYTES)
+        nonce = os.urandom(NONCE_BYTES)
         header = {
             "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "cipher": "AES-256-GCM",
@@ -86,16 +99,29 @@ def restore_encrypted_backup(
     if output_database_path.exists() and not overwrite:
         raise BackupError(f"output already exists: {output_database_path}")
     header, header_bytes, ciphertext = _read_bundle(bundle_path)
+    if len(ciphertext) > MAX_CIPHERTEXT_BYTES:
+        raise ValueError("backup ciphertext exceeds maximum allowed size")
+    if len(ciphertext) < GCM_TAG_BYTES:
+        raise ValueError("backup ciphertext is too short")
+    _validate_header_metadata(header)
+    _validate_kdf_params(header)
     try:
-        salt = base64.b64decode(header["salt"], validate=True)
-        nonce = base64.b64decode(header["nonce"], validate=True)
+        salt_b64 = header["salt"]
+        nonce_b64 = header["nonce"]
+        if not isinstance(salt_b64, str) or not isinstance(nonce_b64, str):
+            raise ValueError("salt and nonce must be base64 strings")
+        salt = base64.b64decode(salt_b64, validate=True)
+        nonce = base64.b64decode(nonce_b64, validate=True)
     except (KeyError, ValueError) as exc:
         raise BackupError("invalid backup header") from exc
+    if len(salt) != SALT_BYTES:
+        raise ValueError(f"invalid salt length: expected {SALT_BYTES} bytes")
+    if len(nonce) != NONCE_BYTES:
+        raise ValueError(f"invalid nonce length: expected {NONCE_BYTES} bytes")
+    key = _derive_key(passphrase, salt, header)
     aad = MAGIC + header_bytes + b"\n"
     try:
-        plaintext = _aesgcm(_derive_key(passphrase, salt, header)).decrypt(
-            nonce, ciphertext, aad
-        )
+        plaintext = _aesgcm(key).decrypt(nonce, ciphertext, aad)
     except Exception as exc:
         raise BackupError("backup authentication failed; passphrase or file is invalid") from exc
     if not plaintext.startswith(b"SQLite format 3\x00"):
@@ -171,9 +197,11 @@ def download_encrypted_backup(
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = response.read()
+            payload = response.read(MAX_BUNDLE_BYTES + 1)
     except urllib.error.URLError as exc:
         raise BackupError(f"backup download failed: {exc.reason}") from exc
+    if len(payload) > MAX_BUNDLE_BYTES:
+        raise ValueError("downloaded backup exceeds maximum allowed size")
     if not payload.startswith(MAGIC):
         raise BackupError("downloaded object is not an AnyLover backup")
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -183,6 +211,8 @@ def download_encrypted_backup(
 
 
 def _read_bundle(bundle_path: Path) -> tuple[dict[str, object], bytes, bytes]:
+    if bundle_path.stat().st_size > MAX_BUNDLE_BYTES:
+        raise ValueError("backup bundle exceeds maximum allowed size")
     payload = bundle_path.read_bytes()
     if not payload.startswith(MAGIC):
         raise BackupError("not an AnyLover backup")
@@ -191,14 +221,63 @@ def _read_bundle(bundle_path: Path) -> tuple[dict[str, object], bytes, bytes]:
     if header_end == -1:
         raise BackupError("backup header is truncated")
     header_bytes = payload[header_start:header_end]
+    if len(header_bytes) > MAX_HEADER_BYTES:
+        raise ValueError("backup header exceeds maximum allowed size")
     try:
         header = json.loads(header_bytes)
     except json.JSONDecodeError as exc:
         raise BackupError("backup header is invalid JSON") from exc
-    return header, header_bytes, payload[header_end + 1 :]
+    if not isinstance(header, dict):
+        raise BackupError("backup header must be a JSON object")
+    ciphertext = payload[header_end + 1 :]
+    if len(ciphertext) > MAX_CIPHERTEXT_BYTES:
+        raise ValueError("backup ciphertext exceeds maximum allowed size")
+    return header, header_bytes, ciphertext
+
+
+def _validate_header_metadata(header: dict[str, object]) -> None:
+    if header.get("schema") != 1 or isinstance(header.get("schema"), bool):
+        raise ValueError("unsupported backup schema version")
+    if header.get("cipher") != "AES-256-GCM":
+        raise ValueError("unsupported backup cipher")
+    if header.get("kdf") != "scrypt":
+        raise ValueError("unsupported backup KDF")
+
+
+def _require_int(header: dict[str, object], key: str) -> int:
+    if key not in header:
+        raise ValueError(f"missing KDF parameter: {key}")
+    value = header[key]
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"KDF parameter '{key}' must be an integer")
+    return value
+
+
+def _validate_kdf_params(header: dict[str, object]) -> tuple[int, int, int]:
+    if header.get("kdf") != "scrypt":
+        raise ValueError("unsupported backup KDF")
+    n = _require_int(header, "n")
+    r = _require_int(header, "r")
+    p = _require_int(header, "p")
+    if n < MIN_SCRYPT_N or n > MAX_SCRYPT_N or (n & (n - 1)) != 0:
+        raise ValueError(
+            f"invalid scrypt n={n}; must be a power of two in [{MIN_SCRYPT_N}, {MAX_SCRYPT_N}]"
+        )
+    if r < MIN_SCRYPT_R or r > MAX_SCRYPT_R:
+        raise ValueError(f"invalid scrypt r={r}; must be in [{MIN_SCRYPT_R}, {MAX_SCRYPT_R}]")
+    if p < MIN_SCRYPT_P or p > MAX_SCRYPT_P:
+        raise ValueError(f"invalid scrypt p={p}; must be in [{MIN_SCRYPT_P}, {MAX_SCRYPT_P}]")
+    if 128 * n * r > MAX_SCRYPT_MEM_BYTES:
+        raise ValueError(
+            f"scrypt memory requirement exceeds limit ({MAX_SCRYPT_MEM_BYTES} bytes)"
+        )
+    return n, r, p
 
 
 def _derive_key(passphrase: str, salt: bytes, header: dict[str, object]) -> bytes:
+    if len(salt) != SALT_BYTES:
+        raise ValueError(f"invalid salt length: expected {SALT_BYTES} bytes")
+    n, r, p = _validate_kdf_params(header)
     try:
         from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
     except ImportError as exc:
@@ -206,9 +285,9 @@ def _derive_key(passphrase: str, salt: bytes, header: dict[str, object]) -> byte
     kdf = Scrypt(
         salt=salt,
         length=32,
-        n=int(header["n"]),
-        r=int(header["r"]),
-        p=int(header["p"]),
+        n=n,
+        r=r,
+        p=p,
     )
     return kdf.derive(passphrase.encode("utf-8"))
 

@@ -8,6 +8,7 @@ from typing import Any
 
 from anylover import __version__
 from anylover.config import Settings
+from anylover.models import MemoryKind
 from anylover.service import AnyLoverService
 
 
@@ -29,6 +30,7 @@ TOOLS: list[dict[str, Any]] = [
                 "query": {"type": "string", "description": "Current topic or user message."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 12},
                 "max_chars": {"type": "integer", "minimum": 500, "maximum": 20000, "default": 6000},
+                "scope": {"type": "string", "description": "Optional scope filter (includes global memories)."},
                 "user_id": {"type": "string"},
                 "companion_id": {"type": "string"},
             },
@@ -51,6 +53,7 @@ TOOLS: list[dict[str, Any]] = [
                 "source_surface": {"type": "string", "description": "codex, chatgpt, claude-code, workbuddy, mobile, etc."},
                 "source_session_id": {"type": "string"},
                 "supersedes_id": {"type": "string"},
+                "scope": {"type": "string", "default": "personal", "description": "Memory scope (e.g., personal, work, coding, group, global)."},
                 "user_id": {"type": "string"},
                 "companion_id": {"type": "string"},
             },
@@ -59,12 +62,50 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {"readOnlyHint": False, "idempotentHint": True},
     },
     {
+        "name": "anylover_propose_memory",
+        "description": "Stage a candidate memory for explicit user confirmation instead of activating it immediately.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["content", "kind", "source_surface"],
+            "properties": {
+                "content": {"type": "string", "minLength": 2, "maxLength": 4000},
+                "kind": {"enum": ["fact", "preference", "boundary", "event", "reflection"]},
+                "importance": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5},
+                "sensitivity": {"enum": ["normal", "sensitive", "secret"], "default": "normal"},
+                "consent_basis": {"enum": ["explicit", "routine", "inferred"], "default": "inferred"},
+                "source_surface": {"type": "string", "description": "codex, chatgpt, claude-code, workbuddy, mobile, etc."},
+                "source_session_id": {"type": "string"},
+                "supersedes_id": {"type": "string"},
+                "scope": {"type": "string", "default": "personal", "description": "Memory scope (e.g., personal, work, coding, group, global)."},
+                "user_id": {"type": "string"},
+                "companion_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "idempotentHint": True},
+    },
+    {
+        "name": "anylover_list_pending",
+        "description": "List staged candidate memories awaiting user confirmation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+                "user_id": {"type": "string"},
+                "companion_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+    },
+    {
         "name": "anylover_list_memories",
         "description": "List stored memory records so the user can inspect or correct them.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+                "scope": {"type": "string", "description": "Optional scope filter (includes global memories)."},
                 "user_id": {"type": "string"},
                 "companion_id": {"type": "string"},
             },
@@ -107,6 +148,27 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "anylover://companion",
+        "name": "Companion profile",
+        "description": "Active companion identity, persona, communication style, and safety contract.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "anylover://boundaries",
+        "name": "Active boundaries",
+        "description": "Active user-defined relationship boundaries.",
+        "mimeType": "text/markdown",
+    },
+    {
+        "uri": "anylover://pending",
+        "name": "Pending memory proposals",
+        "description": "Staged candidate memories awaiting user confirmation.",
+        "mimeType": "application/json",
+    },
+]
+
 
 def dispatch(message: dict[str, Any], service: AnyLoverService) -> dict[str, Any] | None:
     method = message.get("method")
@@ -120,7 +182,10 @@ def dispatch(message: dict[str, Any], service: AnyLoverService) -> dict[str, Any
                 request_id,
                 {
                     "protocolVersion": requested,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"listChanged": False},
+                    },
                     "serverInfo": {"name": "anylover", "version": __version__},
                     "instructions": SERVER_INSTRUCTIONS,
                 },
@@ -144,6 +209,15 @@ def dispatch(message: dict[str, Any], service: AnyLoverService) -> dict[str, Any
                     "isError": False,
                 },
             )
+        if method == "resources/list":
+            return _result(request_id, {"resources": RESOURCES})
+        if method == "resources/read":
+            params = message.get("params") or {}
+            uri = params.get("uri")
+            content = _read_resource(uri, service)
+            if content is None:
+                return _error(request_id, -32002, f"Resource not found: {uri}")
+            return _result(request_id, {"contents": [content]})
         return _error(request_id, -32601, f"Method not found: {method}")
     except (KeyError, TypeError, ValueError) as exc:
         return _result(
@@ -158,6 +232,42 @@ def dispatch(message: dict[str, Any], service: AnyLoverService) -> dict[str, Any
         return _error(request_id, -32603, "Internal error")
 
 
+def _read_resource(uri: str | None, service: AnyLoverService) -> dict[str, Any] | None:
+    if uri == "anylover://companion":
+        companion = service.get_companion()
+        return {
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": json.dumps(companion.to_dict(), ensure_ascii=False),
+        }
+    if uri == "anylover://boundaries":
+        boundaries = [
+            memory
+            for memory in service.list_memories(limit=500)
+            if memory.kind is MemoryKind.BOUNDARY
+        ]
+        if boundaries:
+            body = "\n".join(f"- {memory.content}" for memory in boundaries)
+        else:
+            body = "(No active boundaries stored.)"
+        return {
+            "uri": uri,
+            "mimeType": "text/markdown",
+            "text": f"# Active boundaries\n\n{body}\n",
+        }
+    if uri == "anylover://pending":
+        pending = service.list_pending(limit=100)
+        return {
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": json.dumps(
+                {"memories": [memory.to_dict() for memory in pending]},
+                ensure_ascii=False,
+            ),
+        }
+    return None
+
+
 def _call_tool(
     name: str | None, arguments: dict[str, Any], service: AnyLoverService
 ) -> dict[str, Any]:
@@ -168,6 +278,8 @@ def _call_tool(
             max_chars=int(arguments.get("max_chars", 6000)),
             user_id=arguments.get("user_id"),
             companion_id=arguments.get("companion_id"),
+            record_access=False,
+            scope=arguments.get("scope"),
         ).to_dict()
     if name == "anylover_remember":
         memory, deduplicated = service.remember(
@@ -181,13 +293,37 @@ def _call_tool(
             user_id=arguments.get("user_id"),
             companion_id=arguments.get("companion_id"),
             supersedes_id=arguments.get("supersedes_id"),
+            scope=arguments.get("scope", "personal"),
         )
         return {"memory": memory.to_dict(), "deduplicated": deduplicated}
+    if name == "anylover_propose_memory":
+        memory, deduplicated = service.propose_memory(
+            content=arguments["content"],
+            kind=arguments["kind"],
+            importance=float(arguments.get("importance", 0.5)),
+            sensitivity=arguments.get("sensitivity", "normal"),
+            consent_basis=arguments.get("consent_basis", "inferred"),
+            source_surface=arguments["source_surface"],
+            source_session_id=arguments.get("source_session_id"),
+            user_id=arguments.get("user_id"),
+            companion_id=arguments.get("companion_id"),
+            supersedes_id=arguments.get("supersedes_id"),
+            scope=arguments.get("scope", "personal"),
+        )
+        return {"memory": memory.to_dict(), "deduplicated": deduplicated}
+    if name == "anylover_list_pending":
+        memories = service.list_pending(
+            limit=int(arguments.get("limit", 100)),
+            user_id=arguments.get("user_id"),
+            companion_id=arguments.get("companion_id"),
+        )
+        return {"memories": [memory.to_dict() for memory in memories]}
     if name == "anylover_list_memories":
         memories = service.list_memories(
             limit=int(arguments.get("limit", 100)),
             user_id=arguments.get("user_id"),
             companion_id=arguments.get("companion_id"),
+            scope=arguments.get("scope"),
         )
         return {"memories": [memory.to_dict() for memory in memories]}
     if name == "anylover_forget":

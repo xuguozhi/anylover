@@ -60,6 +60,7 @@ class MemoryRecord:
     status: str
     supersedes_id: str | None
     metadata: dict[str, Any] = field(default_factory=dict)
+    scope: str = "personal"
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
