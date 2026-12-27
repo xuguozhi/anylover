@@ -13,6 +13,8 @@ from anylover.service import AnyLoverService
 
 
 MAX_REQUEST_BYTES = 1_000_000
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_PROPOSALS_PREFIX = "/v1/memories/proposals/"
 
 
 class AnyLoverHTTPServer(ThreadingHTTPServer):
@@ -27,7 +29,7 @@ def build_server(
     port: int = 8765,
     api_token: str | None = None,
 ) -> AnyLoverHTTPServer:
-    loopback = host in {"127.0.0.1", "localhost", "::1"}
+    loopback = host in LOOPBACK_HOSTS
     if not loopback and not api_token:
         raise ValueError("ANYLOVER_API_TOKEN is required when binding beyond loopback")
     server = AnyLoverHTTPServer((host, port), AnyLoverRequestHandler)
@@ -62,11 +64,25 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
                     max_chars=_int_query(query, "max_chars", 6000),
                     user_id=_first(query, "user_id"),
                     companion_id=_first(query, "companion_id"),
+                    record_access=False,
+                    scope=_first(query, "scope"),
                 )
                 self._json(HTTPStatus.OK, context.to_dict())
                 return
             if parsed.path == "/v1/memories":
                 memories = self.server.service.list_memories(
+                    limit=_int_query(query, "limit", 100),
+                    user_id=_first(query, "user_id"),
+                    companion_id=_first(query, "companion_id"),
+                    scope=_first(query, "scope"),
+                )
+                self._json(
+                    HTTPStatus.OK,
+                    {"memories": [memory.to_dict() for memory in memories]},
+                )
+                return
+            if parsed.path == "/v1/memories/proposals":
+                memories = self.server.service.list_pending(
                     limit=_int_query(query, "limit", 100),
                     user_id=_first(query, "user_id"),
                     companion_id=_first(query, "companion_id"),
@@ -85,8 +101,8 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         try:
-            payload = self._read_json()
             if parsed.path == "/v1/memories":
+                payload = self._read_json()
                 memory, deduplicated = self.server.service.remember(
                     content=payload["content"],
                     kind=payload.get("kind", "fact"),
@@ -99,13 +115,68 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
                     companion_id=payload.get("companion_id"),
                     supersedes_id=payload.get("supersedes_id"),
                     metadata=payload.get("metadata"),
+                    scope=payload.get("scope", "personal"),
                 )
                 self._json(
                     HTTPStatus.CREATED,
                     {"memory": memory.to_dict(), "deduplicated": deduplicated},
                 )
                 return
+            if parsed.path == "/v1/memories/proposals":
+                payload = self._read_json()
+                memory, deduplicated = self.server.service.propose_memory(
+                    content=payload["content"],
+                    kind=payload.get("kind", "fact"),
+                    importance=float(payload.get("importance", 0.5)),
+                    sensitivity=payload.get("sensitivity", "normal"),
+                    consent_basis=payload.get("consent_basis", "inferred"),
+                    source_surface=payload.get("source_surface", "mobile"),
+                    source_session_id=payload.get("source_session_id"),
+                    user_id=payload.get("user_id"),
+                    companion_id=payload.get("companion_id"),
+                    scope=payload.get("scope", "personal"),
+                    supersedes_id=payload.get("supersedes_id"),
+                    metadata=payload.get("metadata"),
+                )
+                self._json(
+                    HTTPStatus.CREATED,
+                    {"memory": memory.to_dict(), "deduplicated": deduplicated},
+                )
+                return
+            if parsed.path.startswith(_PROPOSALS_PREFIX):
+                rest = parsed.path[len(_PROPOSALS_PREFIX) :]
+                if rest.endswith("/approve"):
+                    memory_id = rest[: -len("/approve")]
+                    if memory_id and "/" not in memory_id:
+                        payload = self._read_json(allow_empty=True)
+                        memory = self.server.service.approve_memory(
+                            memory_id,
+                            actor=payload.get("actor", "user"),
+                            consent_basis=payload.get("consent_basis", "explicit"),
+                            user_id=payload.get("user_id"),
+                            companion_id=payload.get("companion_id"),
+                        )
+                        self._json(HTTPStatus.OK, {"memory": memory.to_dict()})
+                        return
+                elif rest.endswith("/reject"):
+                    memory_id = rest[: -len("/reject")]
+                    if memory_id and "/" not in memory_id:
+                        payload = self._read_json(allow_empty=True)
+                        rejected = self.server.service.reject_memory(
+                            memory_id,
+                            actor=payload.get("actor", "user"),
+                            user_id=payload.get("user_id"),
+                            companion_id=payload.get("companion_id"),
+                        )
+                        self._json(
+                            HTTPStatus.OK,
+                            {"rejected": rejected, "memory_id": memory_id},
+                        )
+                        return
+                self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
             if parsed.path == "/v1/sessions":
+                payload = self._read_json()
                 session_id = self.server.service.start_session(
                     surface=payload.get("surface", "mobile"),
                     external_session_id=payload.get("external_session_id"),
@@ -116,6 +187,7 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.CREATED, {"session_id": session_id})
                 return
             if parsed.path == "/v1/companion":
+                payload = self._read_json()
                 companion = self.server.service.configure_companion(
                     companion_id=payload.get("companion_id"),
                     display_name=payload["display_name"],
@@ -160,7 +232,7 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         expected = self.server.api_token
         if expected is None:
-            return True
+            return self._validate_loopback_headers()
         supplied = self.headers.get("Authorization", "")
         valid = supplied.startswith("Bearer ") and hmac.compare_digest(
             supplied[7:], expected
@@ -173,8 +245,27 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
             )
         return valid
 
-    def _read_json(self) -> dict[str, Any]:
-        content_length = int(self.headers.get("Content-Length", "0"))
+    def _validate_loopback_headers(self) -> bool:
+        hosts = self.headers.get_all("Host")
+        if not hosts or len(hosts) != 1 or not _is_loopback_host(hosts[0]):
+            self._json(HTTPStatus.FORBIDDEN, {"error": "forbidden_host"})
+            return False
+        origins = self.headers.get_all("Origin")
+        if origins:
+            if len(origins) != 1 or not _is_loopback_origin(origins[0]):
+                self._json(HTTPStatus.FORBIDDEN, {"error": "forbidden_origin"})
+                return False
+        return True
+
+    def _read_json(self, *, allow_empty: bool = False) -> dict[str, Any]:
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            if allow_empty:
+                return {}
+            raise ValueError("invalid request size")
+        content_length = int(raw_length)
+        if content_length == 0 and allow_empty:
+            return {}
         if content_length <= 0 or content_length > MAX_REQUEST_BYTES:
             raise ValueError("invalid request size")
         try:
@@ -203,6 +294,49 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
+
+
+def _is_loopback_host(host_header: str) -> bool:
+    raw = host_header.strip()
+    if not raw:
+        return False
+    if raw == "::1":
+        return True
+    parsed = urlparse(f"//{raw}")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+    hostname = parsed.hostname
+    return hostname is not None and hostname.lower() in LOOPBACK_HOSTS
+
+
+def _is_loopback_origin(origin_header: str) -> bool:
+    raw = origin_header.strip()
+    if not raw or raw.lower() == "null":
+        return False
+    parsed = urlparse(raw)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+    hostname = parsed.hostname
+    return hostname is not None and hostname.lower() in LOOPBACK_HOSTS
 
 
 def _first(query: dict[str, list[str]], key: str) -> str | None:

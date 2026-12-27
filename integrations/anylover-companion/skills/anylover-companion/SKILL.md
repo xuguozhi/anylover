@@ -24,6 +24,8 @@ this Skill's own directory, then verify the returned absolute CLI path with
 software just because a personal message triggered recall. If neither transport
 is available, explain that shared memory is unavailable and continue honestly.
 
+For zero-tool-call startup context, use `anylover export --target {agents-md,claude-memory,openclaw} --scope <scope> --output <path>` to project a marker-managed block into host memory files, and see `integrations/hooks/` for optional `SessionStart`, `PreCompact`, and sync hook templates.
+
 ## Match the user's language
 
 - Reply in the language of the user's current message by default. If the user mixes languages, follow the dominant language or the language requested for the answer.
@@ -40,7 +42,7 @@ is available, explain that shared memory is unavailable and continue honestly.
    - continuity language such as "之前", "又", "还是", "还记得", "我喜欢", "我的", "last time", "again", or "remember" makes stored context potentially useful; or
    - another surface may have written relevant memory since the last retrieval.
 4. Skip retrieval for acknowledgements, greetings without personal content, repeated follow-ups already covered by the current context, and unrelated coding or factual tasks.
-5. Use the complete current message as `query`; let AnyLover rank relevant memories instead of fetching the full store.
+5. Use the complete current message as `query` and pass `scope` (`personal`, `work`, `coding`, `group`, or `global`) when retrieving for a specific surface; let AnyLover rank relevant memories instead of fetching the full store.
 6. Apply the returned companion identity, communication style, boundaries, and relevant memories. Prefer the user's current statement when it conflicts with stored memory. Do not mention memory IDs or provenance metadata unless asked.
 
 Automatic retrieval is not automatic transcript capture. Never store a message merely because it triggered retrieval.
@@ -56,14 +58,16 @@ Store one concise, self-contained memory only when it is likely to matter later.
 - Use `fact` for stable user facts, `preference` for recurring likes or working style, `boundary` for explicit limits, `event` for meaningful shared experiences, and `reflection` only for tentative patterns.
 - Use `consent_basis=explicit` when the user says “记住/remember this,” confirms a save prompt, sets a boundary, or approves sensitive storage.
 - Use `consent_basis=routine` only for a clearly durable, ordinary preference that the user reasonably expects a companion to retain.
-- Use `consent_basis=inferred` sparingly and never for boundaries, health, sexuality, finances, precise location, legal matters, or other sensitive material.
+- Use `consent_basis=inferred` sparingly and never for boundaries, health, sexuality, finances, precise location, legal matters, or other sensitive material. When proposing an inferred or unconfirmed memory, stage it via `anylover_propose_memory` (or CLI `anylover propose`) instead of silently persisting it with `anylover_remember`.
+- Set `scope` to isolate memories across surfaces: `personal` (default, private 1:1 context), `work`, `coding`, `group` (shared channels), or `global` (only for explicitly shared cross-surface facts). Never leak `personal` memories into `group` contexts.
 - Set `source_surface` to the real product, such as `codex`, `chatgpt`, `claude-code`, `workbuddy`, or `mobile`.
 
 Never store passwords, API keys, authentication tokens, private keys, cookies, raw tool traces, or full transcripts. The server rejects `secret` memory. Ask before storing sensitive information; accept refusal without pressure.
 
 ## Inspect, correct, or forget
 
-- Use `anylover_list_memories` when the user asks what is remembered.
+- Use `anylover_list_memories` when the user asks what is remembered (filter by `scope` when relevant).
+- Use `anylover_list_pending` (or CLI `anylover pending`) to review staged proposals; the user explicitly confirms or dismisses them with `anylover approve <id>` / `anylover reject <id>`.
 - Save a correction with `supersedes_id` pointing to the old memory when the user supplies an updated fact.
 - Call `anylover_forget` only after a direct user request and pass `confirmation=DELETE`. Never infer deletion permission.
 - Do not claim cloud deletion has completed unless the sync layer reports it. M0 deletion covers the active local database and retains a content-free tombstone.

@@ -18,6 +18,7 @@ from anylover.backup import (
     upload_encrypted_backup,
 )
 from anylover.config import Settings
+from anylover.export import VALID_TARGETS, render_projection, write_projection_file
 from anylover.service import AnyLoverService
 
 
@@ -54,15 +55,63 @@ def build_parser() -> argparse.ArgumentParser:
     remember_parser.add_argument("--surface", default="cli")
     remember_parser.add_argument("--session-id")
     remember_parser.add_argument("--supersedes")
+    remember_parser.add_argument("--scope", default="personal")
+
+    propose_parser = subparsers.add_parser(
+        "propose", help="Stage a candidate memory for confirmation"
+    )
+    propose_parser.add_argument("content")
+    propose_parser.add_argument(
+        "--kind",
+        choices=["fact", "preference", "boundary", "event", "reflection"],
+        default="fact",
+    )
+    propose_parser.add_argument("--importance", type=float, default=0.5)
+    propose_parser.add_argument(
+        "--sensitivity", choices=["normal", "sensitive", "secret"], default="normal"
+    )
+    propose_parser.add_argument(
+        "--consent", choices=["explicit", "routine", "inferred"], default="inferred"
+    )
+    propose_parser.add_argument("--surface", default="cli")
+    propose_parser.add_argument("--session-id")
+    propose_parser.add_argument("--supersedes")
+    propose_parser.add_argument("--scope", default="personal")
+
+    pending_parser = subparsers.add_parser("pending", help="List pending memory proposals")
+    pending_parser.add_argument("--limit", type=int, default=100)
+    pending_parser.add_argument("--json", action="store_true")
+
+    approve_parser = subparsers.add_parser("approve", help="Approve a pending memory proposal")
+    approve_parser.add_argument("memory_id")
+    approve_parser.add_argument(
+        "--consent-basis", choices=["explicit", "routine", "inferred"], default="explicit"
+    )
+    approve_parser.add_argument("--actor", default="cli")
+
+    reject_parser = subparsers.add_parser("reject", help="Reject a pending memory proposal")
+    reject_parser.add_argument("memory_id")
+    reject_parser.add_argument("--actor", default="cli")
+
+    export_parser = subparsers.add_parser(
+        "export", help="Render a Markdown projection for file-first agents"
+    )
+    export_parser.add_argument("--target", required=True, choices=list(VALID_TARGETS))
+    export_parser.add_argument("--output", type=Path)
+    export_parser.add_argument("--scope")
+    export_parser.add_argument("--max-chars", type=int, default=4000)
+    export_parser.add_argument("--limit", type=int, default=20)
 
     context_parser = subparsers.add_parser("context", help="Build prompt-ready context")
     context_parser.add_argument("--query", default="")
     context_parser.add_argument("--limit", type=int, default=12)
     context_parser.add_argument("--max-chars", type=int, default=6000)
+    context_parser.add_argument("--scope")
     context_parser.add_argument("--json", action="store_true")
 
     list_parser = subparsers.add_parser("list", help="Inspect stored memories")
     list_parser.add_argument("--limit", type=int, default=100)
+    list_parser.add_argument("--scope")
     list_parser.add_argument("--json", action="store_true")
 
     forget_parser = subparsers.add_parser("forget", help="Delete one memory")
@@ -143,12 +192,70 @@ def main(argv: Sequence[str] | None = None) -> int:
                 source_surface=args.surface,
                 source_session_id=args.session_id,
                 supersedes_id=args.supersedes,
+                scope=args.scope,
             )
             _print_json({"memory": memory.to_dict(), "deduplicated": deduplicated})
             return 0
+        if args.command == "propose":
+            memory, deduplicated = service.propose_memory(
+                content=args.content,
+                kind=args.kind,
+                importance=args.importance,
+                sensitivity=args.sensitivity,
+                consent_basis=args.consent,
+                source_surface=args.surface,
+                source_session_id=args.session_id,
+                supersedes_id=args.supersedes,
+                scope=args.scope,
+            )
+            _print_json({"memory": memory.to_dict(), "deduplicated": deduplicated})
+            return 0
+        if args.command == "pending":
+            memories = service.list_pending(limit=args.limit)
+            if args.json:
+                _print_json({"memories": [memory.to_dict() for memory in memories]})
+            else:
+                for memory in memories:
+                    print(
+                        f"{memory.id}\t{memory.kind.value}\t{memory.consent_basis.value}\t"
+                        f"{memory.scope}\t{memory.content}"
+                    )
+            return 0
+        if args.command == "approve":
+            memory = service.approve_memory(
+                args.memory_id,
+                actor=args.actor,
+                consent_basis=args.consent_basis,
+            )
+            _print_json({"memory": memory.to_dict()})
+            return 0
+        if args.command == "reject":
+            rejected = service.reject_memory(
+                args.memory_id,
+                actor=args.actor,
+            )
+            _print_json({"rejected": rejected, "memory_id": args.memory_id})
+            return 0
+        if args.command == "export":
+            rendered = render_projection(
+                service,
+                target=args.target,
+                scope=args.scope,
+                max_chars=args.max_chars,
+                limit=args.limit,
+            )
+            if args.output is not None:
+                path = write_projection_file(args.output, rendered)
+                print(path)
+            else:
+                print(rendered)
+            return 0
         if args.command == "context":
             bundle = service.build_context(
-                query=args.query, limit=args.limit, max_chars=args.max_chars
+                query=args.query,
+                limit=args.limit,
+                max_chars=args.max_chars,
+                scope=args.scope,
             )
             if args.json:
                 _print_json(bundle.to_dict())
@@ -156,7 +263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(bundle.prompt)
             return 0
         if args.command == "list":
-            memories = service.list_memories(limit=args.limit)
+            memories = service.list_memories(limit=args.limit, scope=args.scope)
             if args.json:
                 _print_json({"memories": [memory.to_dict() for memory in memories]})
             else:
