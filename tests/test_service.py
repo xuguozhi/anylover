@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from anylover.config import Settings
 from anylover.models import ConsentBasis, MemoryKind
 from anylover.service import (
     AnyLoverService,
     MemoryPolicyError,
+    _contains_secret,
     _format_context,
     _memory_score,
     _tokens,
@@ -133,8 +136,8 @@ class ServiceTest(unittest.TestCase):
             context = self.service.build_context(query=query, limit=1)
             self.assertEqual(context.memories[0].id, memory.id)
 
-    def test_schema_v2_migration_from_v1(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 2)
+    def test_schema_v3_migration_from_v1(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, 3)
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "v1.sqlite3"
             conn = sqlite3.connect(db_path)
@@ -245,7 +248,7 @@ class ServiceTest(unittest.TestCase):
                     r["name"]
                     for r in check.execute("PRAGMA index_list(memories)").fetchall()
                 }
-            self.assertEqual(version, "2")
+            self.assertEqual(version, str(SCHEMA_VERSION))
             self.assertIn("scope", cols)
             self.assertIn("memories_user_scope_idx", indexes)
 
@@ -574,6 +577,7 @@ class ServiceTest(unittest.TestCase):
             kind="preference",
             importance=0.8,
             source_surface="agent-2",
+            scope="coding",
         )
         self.assertTrue(dedup)
         self.assertEqual(same_p.id, proposed.id)
@@ -592,6 +596,7 @@ class ServiceTest(unittest.TestCase):
             kind="preference",
             importance=1.0,
             source_surface="agent",
+            scope="coding",
         )
         self.assertTrue(dedup)
         self.assertEqual(dup_active.id, approved.id)
@@ -667,6 +672,317 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(
             {"memory.propose", "memory.approve", "memory.reject"}.issubset(actions)
         )
+
+
+class Relay2CoreCorrectnessTest(unittest.TestCase):
+    """Regression tests for scope-aware dedupe, v3 migration, races, supersedes, secrets."""
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        root = Path(self.tempdir.name)
+        self.settings = Settings(data_dir=root, db_path=root / "anylover.sqlite3")
+        self.service = AnyLoverService(self.settings)
+        self.service.ensure_default_companion()
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def _all_memories(self) -> dict[str, str]:
+        return {
+            memory.id: memory.status
+            for memory in self.service.list_memories(include_deleted=True, limit=500)
+        }
+
+    # -- 1. scope-aware dedupe + v3 migration ---------------------------------
+
+    def test_dedupe_is_scope_aware(self) -> None:
+        personal, dedup = self.service.remember(
+            content="Likes oolong tea", source_surface="test", scope="personal"
+        )
+        self.assertFalse(dedup)
+        work, dedup = self.service.remember(
+            content="likes   OOLONG tea", source_surface="test", scope="work"
+        )
+        self.assertFalse(dedup)
+        self.assertNotEqual(personal.id, work.id)
+        self.assertEqual(work.scope, "work")
+        self.assertEqual(
+            [m.id for m in self.service.list_memories(scope="work")], [work.id]
+        )
+        self.assertEqual(
+            [m.id for m in self.service.list_memories(scope="personal")], [personal.id]
+        )
+        again, dedup = self.service.remember(
+            content="Likes oolong tea", source_surface="test", scope="work", importance=0.9
+        )
+        self.assertTrue(dedup)
+        self.assertEqual(again.id, work.id)
+        self.assertEqual(again.importance, 0.9)
+
+        # Proposals dedupe per scope too.
+        proposed, dedup = self.service.propose_memory(
+            content="Likes oolong tea", source_surface="test", scope="coding"
+        )
+        self.assertFalse(dedup)
+        self.assertEqual(proposed.status, "pending")
+        proposed_work, dedup = self.service.propose_memory(
+            content="Likes oolong tea", source_surface="test", scope="work"
+        )
+        self.assertTrue(dedup)
+        self.assertEqual(proposed_work.id, work.id)
+
+    def test_approve_dedupe_is_scope_aware(self) -> None:
+        self.service.remember(content="Prefers vim", source_surface="t", scope="personal")
+        proposed, _ = self.service.propose_memory(
+            content="Prefers vim", source_surface="t", scope="coding"
+        )
+        approved = self.service.approve_memory(proposed.id)
+        self.assertEqual(approved.id, proposed.id)
+        self.assertEqual(approved.status, "active")
+        self.assertEqual(approved.scope, "coding")
+
+    def test_schema_v3_migration_from_v2_rebuilds_dedupe_index(self) -> None:
+        db_path = Path(self.tempdir.name) / "v2.sqlite3"
+        Database(db_path).initialize()
+        # Rewind to a faithful v2 layout: old scope-less dedupe index.
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            DROP INDEX memories_active_dedupe_idx;
+            CREATE UNIQUE INDEX memories_active_dedupe_idx
+            ON memories(companion_id, user_id, kind, normalized_content)
+            WHERE status = 'active';
+            UPDATE schema_meta SET value = '2' WHERE key = 'schema_version';
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        settings = Settings(data_dir=Path(self.tempdir.name), db_path=db_path)
+        service = AnyLoverService(settings)
+        service.ensure_default_companion()
+        # Re-initializing must be idempotent.
+        Database(db_path).initialize()
+
+        with Database(db_path).connect() as check:
+            version = check.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()["value"]
+            index_columns = [
+                row["name"]
+                for row in check.execute(
+                    "PRAGMA index_info(memories_active_dedupe_idx)"
+                ).fetchall()
+            ]
+            unique = {
+                row["name"]: row["unique"]
+                for row in check.execute("PRAGMA index_list(memories)").fetchall()
+            }
+        self.assertEqual(version, "3")
+        self.assertEqual(
+            index_columns,
+            ["companion_id", "user_id", "kind", "scope", "normalized_content"],
+        )
+        self.assertEqual(unique["memories_active_dedupe_idx"], 1)
+
+        first, _ = service.remember(content="Likes tea", source_surface="t", scope="personal")
+        second, dedup = service.remember(content="Likes tea", source_surface="t", scope="work")
+        self.assertFalse(dedup)
+        self.assertNotEqual(first.id, second.id)
+
+    def test_v1_migration_creates_scope_aware_index(self) -> None:
+        with Database(self.settings.db_path).connect() as check:
+            index_columns = [
+                row["name"]
+                for row in check.execute(
+                    "PRAGMA index_info(memories_active_dedupe_idx)"
+                ).fetchall()
+            ]
+        self.assertIn("scope", index_columns)
+
+    # -- 2. concurrent write safety -------------------------------------------
+
+    def test_concurrent_remember_same_memory_from_threads(self) -> None:
+        workers = 16
+        barrier = threading.Barrier(workers)
+        results: list[tuple[str, bool]] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=10)
+                memory, dedup = self.service.remember(
+                    content="Concurrent oolong preference",
+                    kind="preference",
+                    source_surface="thread",
+                )
+                with lock:
+                    results.append((memory.id, dedup))
+            except BaseException as exc:  # noqa: BLE001
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), workers)
+        self.assertEqual(len({memory_id for memory_id, _ in results}), 1)
+        self.assertEqual(sum(1 for _, dedup in results if not dedup), 1)
+        self.assertEqual(len(self.service.list_memories()), 1)
+
+    def test_concurrent_propose_and_approve_from_threads(self) -> None:
+        workers = 8
+        barrier = threading.Barrier(workers)
+        errors: list[BaseException] = []
+        ids: set[str] = set()
+        lock = threading.Lock()
+
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=10)
+                memory, _ = self.service.propose_memory(
+                    content="Concurrent proposal", source_surface="thread"
+                )
+                with lock:
+                    ids.add(memory.id)
+            except BaseException as exc:  # noqa: BLE001
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(len(self.service.list_pending()), 1)
+
+    def test_integrity_error_race_rereads_winning_row(self) -> None:
+        original = Database._create_memory_once
+        calls = {"n": 0}
+        winner: dict[str, str] = {}
+
+        def racing(db_self: Database, **kwargs: object) -> object:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Another writer commits the same memory between our dedupe
+                # check and insert; the unique index then rejects ours.
+                memory, _ = original(db_self, **kwargs)
+                winner["id"] = memory.id
+                raise sqlite3.IntegrityError(
+                    "UNIQUE constraint failed: memories.companion_id"
+                )
+            return original(db_self, **kwargs)
+
+        with mock.patch.object(Database, "_create_memory_once", racing):
+            memory, dedup = self.service.remember(
+                content="Race winner fact", source_surface="test"
+            )
+        self.assertEqual(calls["n"], 2)
+        self.assertTrue(dedup)
+        self.assertEqual(memory.id, winner["id"])
+        self.assertEqual(len(self.service.list_memories()), 1)
+
+    # -- 3. supersedes_id on dedupe hit ----------------------------------------
+
+    def test_supersedes_applied_on_dedupe_hit(self) -> None:
+        coffee, _ = self.service.remember(content="Likes coffee", source_surface="t")
+        tea, _ = self.service.remember(content="Likes tea", source_surface="t")
+
+        again, dedup = self.service.remember(
+            content="Likes tea", source_surface="t", supersedes_id=coffee.id
+        )
+        self.assertTrue(dedup)
+        self.assertEqual(again.id, tea.id)
+        self.assertEqual(again.supersedes_id, coffee.id)
+        statuses = self._all_memories()
+        self.assertEqual(statuses[coffee.id], "superseded")
+        self.assertEqual(statuses[tea.id], "active")
+        self.assertEqual([m.id for m in self.service.list_memories()], [tea.id])
+
+        # Retrying the identical correction is an idempotent no-op.
+        retry, dedup = self.service.remember(
+            content="Likes tea", source_surface="t", supersedes_id=coffee.id
+        )
+        self.assertTrue(dedup)
+        self.assertEqual(retry.id, tea.id)
+
+    def test_supersedes_validation_on_dedupe_hit(self) -> None:
+        tea, _ = self.service.remember(content="Likes tea", source_surface="t")
+        other_user, _ = self.service.remember(
+            content="Likes juice", source_surface="t", user_id="someone-else"
+        )
+        gone, _ = self.service.remember(content="Likes soda", source_surface="t")
+        self.service.forget(gone.id, confirmation="DELETE", actor="t")
+
+        with self.assertRaisesRegex(ValueError, "must not reference the memory being stored"):
+            self.service.remember(content="Likes tea", source_surface="t", supersedes_id=tea.id)
+        with self.assertRaisesRegex(ValueError, "not found"):
+            self.service.remember(
+                content="Likes tea", source_surface="t", supersedes_id="missing-id"
+            )
+        with self.assertRaisesRegex(ValueError, "not found"):
+            self.service.remember(
+                content="Likes tea", source_surface="t", supersedes_id=other_user.id
+            )
+        with self.assertRaisesRegex(ValueError, "active memory"):
+            self.service.remember(content="Likes tea", source_surface="t", supersedes_id=gone.id)
+        # Failed validation must not have touched anything.
+        statuses = self._all_memories()
+        self.assertEqual(statuses[tea.id], "active")
+        self.assertEqual(
+            self.service.list_memories(user_id="someone-else")[0].status, "active"
+        )
+
+    def test_approve_dedupe_still_applies_supersedes(self) -> None:
+        coffee, _ = self.service.remember(content="Likes coffee", source_surface="t")
+        proposed, _ = self.service.propose_memory(
+            content="Likes tea", source_surface="t", supersedes_id=coffee.id
+        )
+        tea, _ = self.service.remember(content="Likes tea", source_surface="t")
+        approved = self.service.approve_memory(proposed.id)
+        self.assertEqual(approved.id, tea.id)
+        statuses = self._all_memories()
+        self.assertEqual(statuses[coffee.id], "superseded")
+        self.assertEqual(statuses[proposed.id], "superseded")
+        self.assertEqual([m.id for m in self.service.list_memories()], [tea.id])
+
+    # -- 5. Secret Guard expansion ---------------------------------------------
+
+    def test_secret_guard_blocks_anylover_stripe_and_slack_tokens(self) -> None:
+        secrets = [
+            "my token is al_live_" + "0123456789abcdef" * 4,
+            "al_live_" + "a" * 32,
+            "stripe key sk_live_" + "A1b2C3d4E5f6G7h8",
+            "sk_test_" + "Zz9" * 8,
+            "restricted rk_live_" + "x" * 24,
+            "slack xoxb-1234567890-abcdefghij",
+            "xoxp-12345-67890-abcdef",
+        ]
+        for secret in secrets:
+            with self.subTest(secret=secret):
+                self.assertTrue(_contains_secret(secret))
+                with self.assertRaises(MemoryPolicyError):
+                    self.service.remember(content=secret, source_surface="t")
+                with self.assertRaises(MemoryPolicyError):
+                    self.service.propose_memory(content=secret, source_surface="t")
+        benign = [
+            "AnyLover tokens start with al_live_ followed by hex",
+            "al_live_short",
+            "Stripe keys look like sk_live_ prefixes",
+            "Slack uses xoxb- tokens for bots",
+            "task_live_dashboard is a project name",
+        ]
+        for text in benign:
+            with self.subTest(text=text):
+                self.assertFalse(_contains_secret(text))
+        self.assertEqual(self.service.list_memories(), [])
+        self.assertEqual(self.service.list_pending(), [])
 
 
 if __name__ == "__main__":

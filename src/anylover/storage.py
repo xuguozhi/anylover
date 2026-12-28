@@ -19,7 +19,13 @@ from anylover.models import (
 )
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+_ACTIVE_DEDUPE_INDEX_SQL = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS memories_active_dedupe_idx "
+    "ON memories(companion_id, user_id, kind, scope, normalized_content) "
+    "WHERE status = 'active'"
+)
 
 
 def utcnow() -> str:
@@ -31,15 +37,19 @@ class Database:
         self.path = path
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
+    def connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 10000")
         try:
+            if immediate:
+                # Acquire the write lock before the dedupe SELECT so that
+                # read-check-insert sequences are serialized across writers.
+                connection.execute("BEGIN IMMEDIATE")
             yield connection
             connection.commit()
-        except Exception:
+        except BaseException:
             connection.rollback()
             raise
         finally:
@@ -102,10 +112,6 @@ class Database:
                 CREATE INDEX IF NOT EXISTS memories_scope_idx
                 ON memories(companion_id, user_id, status, kind, updated_at DESC);
 
-                CREATE UNIQUE INDEX IF NOT EXISTS memories_active_dedupe_idx
-                ON memories(companion_id, user_id, kind, normalized_content)
-                WHERE status = 'active';
-
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id TEXT PRIMARY KEY,
                     action TEXT NOT NULL,
@@ -131,6 +137,7 @@ class Database:
                 ON memories(companion_id, user_id, status, scope)
                 """
             )
+            _migrate_active_dedupe_index(connection)
             connection.execute(
                 "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -251,57 +258,141 @@ class Database:
     ) -> tuple[MemoryRecord, bool]:
         if status not in {"active", "pending"}:
             raise ValueError(f"unsupported initial memory status: {status!r}")
+        kwargs = dict(
+            companion_id=companion_id,
+            user_id=user_id,
+            kind=kind,
+            content=content,
+            normalized_content=normalized_content,
+            importance=importance,
+            sensitivity=sensitivity,
+            consent_basis=consent_basis,
+            source_surface=source_surface,
+            source_session_id=source_session_id,
+            supersedes_id=supersedes_id,
+            metadata=metadata,
+            scope=scope,
+            status=status,
+        )
+        try:
+            return self._create_memory_once(**kwargs)
+        except sqlite3.IntegrityError:
+            # BEGIN IMMEDIATE serializes writers, so this only happens if another
+            # process bypassed the lock (or an older writer is still running).
+            # Re-run once: the dedupe SELECT now sees the winning active row.
+            if status != "active":
+                raise
+            return self._create_memory_once(**kwargs)
+
+    def _create_memory_once(
+        self,
+        *,
+        companion_id: str,
+        user_id: str,
+        kind: MemoryKind,
+        content: str,
+        normalized_content: str,
+        importance: float,
+        sensitivity: Sensitivity,
+        consent_basis: ConsentBasis,
+        source_surface: str,
+        source_session_id: str | None,
+        supersedes_id: str | None,
+        metadata: dict[str, Any] | None,
+        scope: str,
+        status: str,
+    ) -> tuple[MemoryRecord, bool]:
         memory_id = str(uuid.uuid4())
         now = utcnow()
-        with self.connect() as connection:
+        with self.connect(immediate=True) as connection:
             if status == "active":
                 existing = connection.execute(
                     """
                     SELECT * FROM memories
-                    WHERE companion_id = ? AND user_id = ? AND kind = ?
+                    WHERE companion_id = ? AND user_id = ? AND kind = ? AND scope = ?
                       AND normalized_content = ? AND status = 'active'
                     """,
-                    (companion_id, user_id, kind.value, normalized_content),
+                    (companion_id, user_id, kind.value, scope, normalized_content),
                 ).fetchone()
                 if existing:
+                    superseded = None
+                    if supersedes_id and supersedes_id != existing["supersedes_id"]:
+                        # A dedupe hit must still honour an explicit correction;
+                        # retries of an already-applied supersede are a no-op.
+                        _validate_supersedes(
+                            connection,
+                            supersedes_id=supersedes_id,
+                            companion_id=companion_id,
+                            user_id=user_id,
+                            exclude_id=existing["id"],
+                        )
+                        _mark_superseded(
+                            connection,
+                            memory_id=supersedes_id,
+                            companion_id=companion_id,
+                            user_id=user_id,
+                            now=now,
+                        )
+                        superseded = supersedes_id
                     connection.execute(
                         """
                         UPDATE memories
                         SET importance = MAX(importance, ?), updated_at = ?,
-                            source_surface = ?, source_session_id = COALESCE(?, source_session_id)
+                            source_surface = ?, source_session_id = COALESCE(?, source_session_id),
+                            supersedes_id = COALESCE(supersedes_id, ?)
                         WHERE id = ?
                         """,
-                        (importance, now, source_surface, source_session_id, existing["id"]),
+                        (
+                            importance,
+                            now,
+                            source_surface,
+                            source_session_id,
+                            superseded,
+                            existing["id"],
+                        ),
                     )
                     row = connection.execute(
                         "SELECT * FROM memories WHERE id = ?", (existing["id"],)
                     ).fetchone()
+                    detail: dict[str, Any] = {"scope": scope}
+                    if superseded:
+                        detail["superseded_id"] = superseded
                     self._audit(
                         connection,
                         action="memory.deduplicate",
                         actor=source_surface,
                         target_type="memory",
                         target_id=existing["id"],
+                        detail=detail,
                     )
                     return _memory_from_row(row), True
             else:
                 existing = connection.execute(
                     """
                     SELECT * FROM memories
-                    WHERE companion_id = ? AND user_id = ? AND kind = ?
+                    WHERE companion_id = ? AND user_id = ? AND kind = ? AND scope = ?
                       AND normalized_content = ? AND status IN ('active', 'pending')
                     ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END
                     LIMIT 1
                     """,
-                    (companion_id, user_id, kind.value, normalized_content),
+                    (companion_id, user_id, kind.value, scope, normalized_content),
                 ).fetchone()
                 if existing:
                     if existing["status"] == "pending":
+                        if supersedes_id and supersedes_id != existing["supersedes_id"]:
+                            _validate_supersedes(
+                                connection,
+                                supersedes_id=supersedes_id,
+                                companion_id=companion_id,
+                                user_id=user_id,
+                                exclude_id=existing["id"],
+                            )
                         connection.execute(
                             """
                             UPDATE memories
                             SET importance = MAX(importance, ?), updated_at = ?,
-                                source_surface = ?, source_session_id = COALESCE(?, source_session_id)
+                                source_surface = ?, source_session_id = COALESCE(?, source_session_id),
+                                supersedes_id = COALESCE(supersedes_id, ?)
                             WHERE id = ?
                             """,
                             (
@@ -309,6 +400,7 @@ class Database:
                                 now,
                                 source_surface,
                                 source_session_id,
+                                supersedes_id,
                                 existing["id"],
                             ),
                         )
@@ -321,31 +413,28 @@ class Database:
                         actor=source_surface,
                         target_type="memory",
                         target_id=existing["id"],
-                        detail={"status": existing["status"], "proposed": True},
+                        detail={
+                            "status": existing["status"],
+                            "proposed": True,
+                            "scope": scope,
+                        },
                     )
                     return _memory_from_row(existing), True
 
             if supersedes_id:
-                superseded_row = connection.execute(
-                    """
-                    SELECT id, status FROM memories
-                    WHERE id = ? AND companion_id = ? AND user_id = ?
-                    """,
-                    (supersedes_id, companion_id, user_id),
-                ).fetchone()
-                if not superseded_row:
-                    raise ValueError(
-                        f"supersedes_id not found for this companion/user: {supersedes_id}"
-                    )
-                if superseded_row["status"] != "active":
-                    raise ValueError(
-                        f"supersedes_id must reference an active memory, got status={superseded_row['status']!r}"
-                    )
+                _validate_supersedes(
+                    connection,
+                    supersedes_id=supersedes_id,
+                    companion_id=companion_id,
+                    user_id=user_id,
+                )
                 if status == "active":
-                    connection.execute(
-                        "UPDATE memories SET status = 'superseded', updated_at = ? "
-                        "WHERE id = ? AND companion_id = ? AND user_id = ?",
-                        (now, supersedes_id, companion_id, user_id),
+                    _mark_superseded(
+                        connection,
+                        memory_id=supersedes_id,
+                        companion_id=companion_id,
+                        user_id=user_id,
+                        now=now,
                     )
             connection.execute(
                 """
@@ -491,7 +580,7 @@ class Database:
         policy_validator: Any = None,
     ) -> MemoryRecord:
         now = utcnow()
-        with self.connect() as connection:
+        with self.connect(immediate=True) as connection:
             row = connection.execute(
                 """
                 SELECT * FROM memories
@@ -513,11 +602,35 @@ class Database:
             existing = connection.execute(
                 """
                 SELECT * FROM memories
-                WHERE companion_id = ? AND user_id = ? AND kind = ?
+                WHERE companion_id = ? AND user_id = ? AND kind = ? AND scope = ?
                   AND normalized_content = ? AND status = 'active'
                 """,
-                (companion_id, user_id, row["kind"], row["normalized_content"]),
+                (
+                    companion_id,
+                    user_id,
+                    row["kind"],
+                    row["scope"],
+                    row["normalized_content"],
+                ),
             ).fetchone()
+            supersedes_id = row["supersedes_id"]
+            if supersedes_id and (existing is None or supersedes_id != existing["id"]):
+                superseded_row = connection.execute(
+                    """
+                    SELECT id FROM memories
+                    WHERE id = ? AND companion_id = ? AND user_id = ?
+                      AND status = 'active'
+                    """,
+                    (supersedes_id, companion_id, user_id),
+                ).fetchone()
+                if superseded_row:
+                    _mark_superseded(
+                        connection,
+                        memory_id=supersedes_id,
+                        companion_id=companion_id,
+                        user_id=user_id,
+                        now=now,
+                    )
             if existing:
                 connection.execute(
                     """
@@ -535,27 +648,10 @@ class Database:
                     target_id=memory_id,
                     detail={"deduplicated": True, "active_id": existing["id"]},
                 )
-                return _memory_from_row(existing)
-
-            supersedes_id = row["supersedes_id"]
-            if supersedes_id:
-                superseded_row = connection.execute(
-                    """
-                    SELECT id FROM memories
-                    WHERE id = ? AND companion_id = ? AND user_id = ?
-                      AND status = 'active'
-                    """,
-                    (supersedes_id, companion_id, user_id),
+                refreshed = connection.execute(
+                    "SELECT * FROM memories WHERE id = ?", (existing["id"],)
                 ).fetchone()
-                if superseded_row:
-                    connection.execute(
-                        """
-                        UPDATE memories
-                        SET status = 'superseded', updated_at = ?
-                        WHERE id = ? AND companion_id = ? AND user_id = ?
-                        """,
-                        (now, supersedes_id, companion_id, user_id),
-                    )
+                return _memory_from_row(refreshed)
 
             connection.execute(
                 """
@@ -719,4 +815,68 @@ def _memory_from_row(row: sqlite3.Row) -> MemoryRecord:
         supersedes_id=row["supersedes_id"],
         metadata=json.loads(row["metadata_json"] or "{}"),
         scope=row["scope"],
+    )
+
+
+def _migrate_active_dedupe_index(connection: sqlite3.Connection) -> None:
+    """Ensure the active dedupe index includes ``scope`` (schema v3).
+
+    v1/v2 databases created the index without ``scope``, which made the same
+    text in two scopes collapse into one record. Adding a column only relaxes
+    uniqueness, so dropping and recreating the index can never fail on
+    existing rows. Idempotent: a v3 index is left untouched.
+    """
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'memories_active_dedupe_idx'"
+    ).fetchone()
+    if row is not None:
+        columns = connection.execute(
+            "PRAGMA index_info(memories_active_dedupe_idx)"
+        ).fetchall()
+        if "scope" in {column["name"] for column in columns}:
+            return
+        connection.execute("DROP INDEX memories_active_dedupe_idx")
+    connection.execute(_ACTIVE_DEDUPE_INDEX_SQL)
+
+
+def _validate_supersedes(
+    connection: sqlite3.Connection,
+    *,
+    supersedes_id: str,
+    companion_id: str,
+    user_id: str,
+    exclude_id: str | None = None,
+) -> None:
+    if exclude_id is not None and supersedes_id == exclude_id:
+        raise ValueError("supersedes_id must not reference the memory being stored")
+    superseded_row = connection.execute(
+        """
+        SELECT id, status FROM memories
+        WHERE id = ? AND companion_id = ? AND user_id = ?
+        """,
+        (supersedes_id, companion_id, user_id),
+    ).fetchone()
+    if not superseded_row:
+        raise ValueError(
+            f"supersedes_id not found for this companion/user: {supersedes_id}"
+        )
+    if superseded_row["status"] != "active":
+        raise ValueError(
+            "supersedes_id must reference an active memory, "
+            f"got status={superseded_row['status']!r}"
+        )
+
+
+def _mark_superseded(
+    connection: sqlite3.Connection,
+    *,
+    memory_id: str,
+    companion_id: str,
+    user_id: str,
+    now: str,
+) -> None:
+    connection.execute(
+        "UPDATE memories SET status = 'superseded', updated_at = ? "
+        "WHERE id = ? AND companion_id = ? AND user_id = ? AND status = 'active'",
+        (now, memory_id, companion_id, user_id),
     )

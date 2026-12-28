@@ -8,15 +8,15 @@
 
 你换了模型、换了工具或开了新会话，伴侣仍可以在你允许的范围内记得你的偏好、边界和共同经历。记忆默认留在你的电脑上，也可以制作加密备份；它不属于某一家模型公司。
 
-> 当前版本是可运行的 M0 框架，适合开发者和早期体验者。它还不是完整的消费级聊天 App。
+> 当前版本为开发者预览版（含 P0/P1 强化与可选托管 **Cloud MCP Beta**），可直接在浏览器试玩或接通 **Meta Muse / Muse Code / Claude Code / Codex / OpenClaw**：[`https://anylover-hub.cloud.run`](https://anylover-hub.cloud.run)。它还不是完整的原生手机聊天 App。
 
 ## 英文和其他语言
 
 - ✅ 完整中文说明：本页
 - ✅ 完整英文说明：[README.en.md](README.en.md)
-- ✅ 记忆内容支持任意 UTF-8 语言；检索已覆盖拉丁、CJK、西里尔、希腊、阿拉伯、天城文等 Unicode 字符脚本
+- ✅ 记忆内容支持任意 UTF-8 语言；检索已覆盖拉丁、CJK（含 bigram）、西里尔、希腊、阿拉伯、天城文等 Unicode 字符脚本
 - ✅ Agent Skill 默认跟随用户当前语言回复，也接受明确指定的输出语言
-- ✅ 日语、韩语、西班牙语、葡萄牙语和俄语 README 入口
+- ✅ 日语、韩语、西班牙语、葡萄牙文和俄语 README 入口
 - ⬜ 法语、德语、阿拉伯语、印地语等更多完整翻译文档
 - ⬜ 各语言专用的词法/语义检索和桌面、手机界面
 
@@ -27,17 +27,19 @@
 
 ## 当前已经实现
 
-- ✅ 同一份本地伴侣身份和长期记忆
-- ✅ 事实、偏好、边界、共同事件和暂定反思五类记忆
-- ✅ 记忆来源、同意依据、纠正、去重、删除墓碑和审计
-- ✅ Codex、ChatGPT 桌面端、Claude Code、WorkBuddy 与普通 CLI 接入
-- ✅ CLI、STDIO MCP 和带鉴权 HTTP API
-- ✅ scrypt + AES-256-GCM 加密备份及 HTTPS 上传/下载
-- ✅ 自动检测 Agent 的一键安装器和幂等配置更新
-- ✅ `npx skills add zifacorp/anylover` 通用 Skill 安装，以及无 MCP 时的 CLI 记忆接入
-- ✅ 自动化测试覆盖记忆、MCP、HTTP、备份、安装流程和多语言检索
+- ✅ 同一份伴侣身份和长期记忆（默认本机 SQLite，可选开启 Cloud MCP Beta 隔离云端 Vault）
+- ✅ 事实、偏好、边界、共同事件和暂定反思五类记忆，支持 `scope` 作用域隔离（`personal` / `work` / `coding` / `group` / `global`）
+- ✅ 候选记忆确认队列（`propose` / `pending` / `approve` / `reject`）、记忆来源、同意依据、纠正、去重、删除墓碑和审计
+- ✅ 确定性 Secret 拦截（OpenAI/Anthropic、GitHub、AWS、Google、PEM、JWT）与 `<stored_memories>` 提示注入缓解包装
+- ✅ Unicode 检索增强（CJK bigram + 停用词过滤 + IDF 加权 + 边界单独全量置顶读取）
+- ✅ `anylover export` 标记块安全投影（`AGENTS.md` / `MEMORY.md` / `soul.md`）与生命周期 Hooks（`integrations/hooks/`）
+- ✅ CLI、STDIO MCP（含 `anylover://` Resources）、带鉴权 REST API 与无状态 Streamable HTTP `/mcp`（内置回环 `Host`/`Origin` 校验）
+- ✅ **Meta Muse**（手机 / WhatsApp / AI 眼镜 / Muse Charm）与 **Muse Code CLI**、Codex、ChatGPT 桌面端、Claude Code、WorkBuddy、OpenClaw 与普通 CLI 接入
+- ✅ 在线互动工作台与可选 **Cloud MCP (Beta)**（`https://anylover-hub.cloud.run`、`https://anylover-hub.cloud.run/mcp`、公开 `/SKILL.md`、SHA-256 哈希 Bearer Token）
+- ✅ scrypt（含 KDF 参数与包体上界校验）+ AES-256-GCM 加密备份及 HTTPS 上传/下载
+- ✅ 自动检测 Agent 的一键安装器、`npx skills add zifacorp/anylover` 通用 Skill 安装及自动化测试覆盖
 
-尚未实现的多设备同步、ChatGPT Web、手机 App 和本地数据库静态加密统一列在[开发路线图](docs/03-roadmap.md)，不会混在已交付能力里。
+尚未实现的本地 SQLite 静态加密（SQLCipher/Keychain）、真 E2EE 多设备增量同步、官方 OAuth 2.1 插件上架（ChatGPT Web / Muse Connector Directory）、原生手机 App、自动会话结束提取、ZifaMem `MemoryEngine` 插件和 FTS5/向量检索统一列在[开发路线图](docs/03-roadmap.md)，不会混在已交付能力里。
 
 ## 快速开始（推荐）
 
@@ -109,15 +111,17 @@ AnyLover 不会默认保存整段聊天。普通、稳定且未来有用的信�
 
 ## 目前支持哪些入口
 
-| 使用入口 | 当前状态 | 说明 |
+| 入口 | 当前状态 | 接入方式 |
 |---|---|---|
-| Codex CLI / IDE | ✅ 可用 | Skill + 本地 CLI；可选 STDIO MCP |
+| **Meta Muse**（手机/WhatsApp/眼镜/Charm） | ✅ 可用（Beta） | Streamable HTTP `/mcp`（可选 Cloud MCP Beta 或自托管 `anylover serve` + 隧道；Muse Network 使用 `scope=group`） |
+| **Muse Code CLI** | ✅ 可用 | 自动发现 `~/.agents/skills/` + `~/.config/muse/settings.json` + `.muse/hooks.json` |
+| Codex CLI / IDE | ✅ 可用 | Skill + 本地 CLI；可选 STDIO MCP 与 `AGENTS.md` 投影 |
 | ChatGPT 桌面端 | ✅ 可用 | 与同一台 Codex host 共享 MCP 配置 |
-| Claude Code | ✅ 可用 | 用户级 Skill + 本地 CLI；可选 STDIO MCP |
+| Claude Code | ✅ 可用 | 用户级 Skill + 本地 CLI；可选 STDIO MCP 与 `SessionStart`/`PreCompact` Hooks |
 | WorkBuddy 5.3.x | ✅ 实验可用 | 按当前本机配置结构适配，安装后需重启 |
 | Cursor / Windsurf / OpenCode | ✅ Skill 安装与 CLI 接入 | 通过 Skills CLI 安装；需要本地命令执行能力 |
 | Gemini CLI / GitHub Copilot | ✅ Skill 安装与 CLI 接入 | `-a gemini-cli` / `-a github-copilot` |
-| OpenClaw / CodeBuddy | ✅ Skill 安装与 CLI 接入 | `-a openclaw` / `-a codebuddy`；CodeBuddy 与 WorkBuddy 分别适配 |
+| OpenClaw / CodeBuddy | ✅ Skill 安装与 CLI 接入 | `-a openclaw` / `-a codebuddy`（OpenClaw 支持 `MEMORY.md` 投影与 DM/群聊隔离） |
 | 普通 CLI Agent | ✅ 可用 | 通过 MCP 或 `anylover context` 接入 |
 
 新增入口已在隔离目录验证 Skill 安装、配套文件和 CLI 闭环，未逐一验证各 Agent 应用的对话行为。完整的 Agent 标识和安装路径由 [Skills CLI](https://github.com/vercel-labs/skills#supported-agents) 维护，更多兼容 Agent 可用 `-a` 选择。

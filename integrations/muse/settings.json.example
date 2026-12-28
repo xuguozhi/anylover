@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "anylover": {
+      "type": "stdio",
+      "command": "/absolute/path/to/anylover-mcp",
+      "args": []
+    },
+    "anylover-remote": {
+      "type": "http",
+      "url": "https://<your-anylover-host>/mcp",
+      "headers": {
+        "Authorization": "Bearer ${ANYLOVER_API_TOKEN}"
+      }
+    }
+  }
+}

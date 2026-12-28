@@ -51,6 +51,12 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{30,}"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
     re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+    # AnyLover's own Cloud Vault / API bearer tokens.
+    re.compile(r"(?<![A-Za-z0-9])al_live_[0-9a-fA-F]{32,}"),
+    # Stripe secret and restricted keys.
+    re.compile(r"(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+    # Slack bot/app/user/refresh/legacy tokens.
+    re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}"),
 )
 
 _EN_STOPWORDS = frozenset(

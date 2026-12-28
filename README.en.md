@@ -8,13 +8,13 @@
 
 Switch models, switch tools, open a new session — your companion still remembers your preferences, your boundaries, and what you've been through together, within the limits you set. Memory lives in a local SQLite database by default and can be exported as an encrypted backup. It doesn't belong to a model provider.
 
-> **Status: M0 preview.** This is a working runtime for developers and early adopters, not a finished consumer chat app. See [what's missing](#not-implemented-yet) before you trust it with anything sensitive.
+> **Status: Developer preview (P0/P1 upgrades + optional Cloud MCP Beta).** Try the live playground (Sandbox stays browser-only) or connect **Meta Muse / Muse Code / Claude Code / Codex / OpenClaw** at [`https://anylover-hub.cloud.run`](https://anylover-hub.cloud.run). It is not yet a native mobile chat app. See [what's missing](#not-implemented-yet) before storing anything sensitive.
 
 ## English and other languages
 
 - ✅ Full English documentation: this page
 - ✅ Full Chinese documentation: [README.md](README.md)
-- ✅ UTF-8 memory content in any language; deterministic retrieval covers Latin, CJK, Cyrillic, Greek, Arabic, Devanagari, and other Unicode word-like scripts
+- ✅ UTF-8 memory content in any language; deterministic retrieval covers Latin, CJK (with bigrams), Cyrillic, Greek, Arabic, Devanagari, and other Unicode word-like scripts
 - ✅ The Agent Skill follows the user's current language or an explicitly requested output language
 - ✅ README entry points in Japanese, Korean, Spanish, Portuguese, and Russian
 - ⬜ Full translated documentation for French, German, Arabic, Hindi, and other locales
@@ -33,27 +33,28 @@ The usual fix is a `CLAUDE.md` or `AGENTS.md` file with a few lines about yourse
 
 ## What actually works today
 
-- ✅ One local companion identity and long-term memory, shared across surfaces
-- ✅ Five memory kinds: fact, preference, boundary, shared event, tentative reflection
-- ✅ Provenance, consent basis, correction/supersession, dedup, deletion tombstones, audit events
-- ✅ Adapters for Codex, ChatGPT desktop, Claude Code, WorkBuddy, and plain CLI agents
-- ✅ CLI, STDIO MCP server, and a token-authenticated HTTP API
-- ✅ scrypt + AES-256-GCM encrypted backup, restore, and HTTPS transfer
-- ✅ Agent-detecting one-click installer with idempotent config merging
-- ✅ Portable installation with `npx skills add zifacorp/anylover`, plus CLI memory access without MCP
-- ✅ Automated tests covering memory, MCP, HTTP, backup, installation, and multilingual retrieval
+- ✅ One companion identity and long-term memory (local SQLite by default, or optional isolated Cloud MCP Beta vault)
+- ✅ Five memory kinds (fact, preference, boundary, shared event, tentative reflection) with **`scope` isolation** (`personal` / `work` / `coding` / `group` / `global`)
+- ✅ Pending review queue (`propose` / `pending` / `approve` / `reject`), provenance, consent basis, correction/supersession, dedup, deletion tombstones, audit events
+- ✅ Deterministic Secret Guard (OpenAI/Anthropic, GitHub, AWS, Google, PEM, JWT) + `<stored_memories>` prompt-injection mitigation framing
+- ✅ Marker-safe file projection (`anylover export` for `AGENTS.md` / `MEMORY.md` / `soul.md`) + fail-open lifecycle hooks (`integrations/hooks/`)
+- ✅ Adapters for **Meta Muse** (phone / WhatsApp / AI Glasses / Muse Charm), **Muse Code CLI**, Codex, ChatGPT desktop, Claude Code, WorkBuddy, OpenClaw, and plain CLI agents
+- ✅ CLI, STDIO MCP (with `anylover://` resources), token-authenticated REST API, and stateless Streamable HTTP `/mcp` (with loopback `Host`/`Origin` validation)
+- ✅ Hosted interactive playground + optional **Cloud MCP (Beta)** (`https://anylover-hub.cloud.run`, `https://anylover-hub.cloud.run/mcp`, public `/SKILL.md`, SHA-256 hashed Bearer tokens)
+- ✅ scrypt (with strict KDF parameter and bundle bounds) + AES-256-GCM encrypted backup, restore, and HTTPS transfer
+- ✅ Agent-detecting one-click installer, portable `npx skills add zifacorp/anylover`, and automated tests
 
 ### Not implemented yet
 
-Multi-device sync, ChatGPT Web, mobile apps, and database encryption at rest are **not** built. They are tracked separately in the [roadmap](docs/03-roadmap.md) and deliberately not mixed into the list above.
+Local SQLite encryption at rest (SQLCipher/Keychain), true E2EE multi-device incremental sync, official OAuth 2.1 plugin/directory listing (ChatGPT Web & Meta Muse Connector Platform), native iOS/Android apps, automatic end-of-session candidate extraction, ZifaMem `MemoryEngine` plugin, and FTS5/embedding retrieval are **not** built yet. They are tracked separately in the [roadmap](docs/03-roadmap.md) and deliberately not mixed into the list above.
 
 ## Why not just use an existing memory server?
 
-Cross-agent memory is a crowded space — mem0, Letta, basic-memory, and the official memory MCP server all overlap with the "let the AI remember you" pitch. AnyLover's retrieval is currently simpler than several of them (weighted scoring over recent memories; FTS5/embeddings are M1 work).
+Cross-agent memory is a crowded space — mem0, Letta, basic-memory, and the official memory MCP server all overlap with the "let the AI remember you" pitch. AnyLover's retrieval currently uses deterministic Unicode tokenization, CJK bigrams, EN/ZH stopword filtering, IDF-style weighting, and unbounded pinned boundary fetch (FTS5/embeddings are M1 work).
 
 What is less common here:
 
-1. **Consent is a first-class field.** Every memory carries `explicit` / `routine` / `inferred`. Boundaries and sensitive material require explicit consent. Secret-class data (passwords, API keys, tokens, private keys, cookies) is rejected by design, not by convention.
+1. **Consent is a first-class field.** Every memory carries `explicit` / `routine` / `inferred`. Boundaries and sensitive material require explicit consent. Secret-class data (passwords, API keys, tokens, private keys, cookies) is rejected by deterministic regex checks in both `remember` and `propose_memory`.
 2. **Deletion leaves a content-free tombstone**, so a future sync layer can propagate the deletion instead of resurrecting the memory from another device.
 3. **Anti-dark-pattern rules are part of the product contract**, not a blog post: no affection scores, no streaks, no paid intimacy, no guilt-based retention, no "I'll be sad if you leave."
 
@@ -133,13 +134,15 @@ You can also steer it directly:
 
 | Surface | Status | How |
 |---|---|---|
-| Codex CLI / IDE | ✅ Working | Skill + local CLI; optional STDIO MCP |
+| **Meta Muse** (Mobile/WhatsApp/Glasses/Charm) | ✅ Working (Beta) | Streamable HTTP `/mcp` (Cloud MCP Beta or self-hosted `anylover serve` + tunnel; `scope=group` on Muse Network) |
+| **Muse Code CLI** | ✅ Working | Auto-discovers `~/.agents/skills/` + `~/.config/muse/settings.json` + `.muse/hooks.json` |
+| Codex CLI / IDE | ✅ Working | Skill + local CLI; optional STDIO MCP & `AGENTS.md` projection |
 | ChatGPT desktop | ✅ Working | Shares the MCP config with Codex on the same host |
-| Claude Code | ✅ Working | User-level Skill + local CLI; optional STDIO MCP |
+| Claude Code | ✅ Working | User-level Skill + local CLI; optional STDIO MCP & `SessionStart`/`PreCompact` hooks |
 | WorkBuddy 5.3.x | ⚠️ Experimental | Adapted to the config layout observed on one machine; restart required after install |
 | Cursor / Windsurf / OpenCode | ✅ Skill installation + CLI | Requires local command execution |
 | Gemini CLI / GitHub Copilot | ✅ Skill installation + CLI | `-a gemini-cli` / `-a github-copilot` |
-| OpenClaw / CodeBuddy | ✅ Skill installation + CLI | `-a openclaw` / `-a codebuddy`; WorkBuddy remains a separate integration |
+| OpenClaw / CodeBuddy | ✅ Skill installation + CLI | `-a openclaw` / `-a codebuddy` (OpenClaw supports `MEMORY.md` projection & DM/group isolation) |
 | Any CLI agent | ✅ Working | Via MCP or `anylover context` |
 
 The new targets have isolated Skill installation and CLI-flow verification, not individual in-app conversation certification. The [Skills CLI agent registry](https://github.com/vercel-labs/skills#supported-agents) maintains agent names and install paths; use `-a` for additional compatible agents.

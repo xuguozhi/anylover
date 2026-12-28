@@ -101,6 +101,11 @@ def build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("--scope")
     export_parser.add_argument("--max-chars", type=int, default=4000)
     export_parser.add_argument("--limit", type=int, default=20)
+    export_parser.add_argument(
+        "--include-sensitive",
+        action="store_true",
+        help="Include sensitive memories in the plaintext projection (excluded by default)",
+    )
 
     context_parser = subparsers.add_parser("context", help="Build prompt-ready context")
     context_parser.add_argument("--query", default="")
@@ -243,6 +248,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scope=args.scope,
                 max_chars=args.max_chars,
                 limit=args.limit,
+                include_sensitive=args.include_sensitive,
             )
             if args.output is not None:
                 path = write_projection_file(args.output, rendered)
