@@ -32,9 +32,15 @@ Copy [`hooks.json.example`](hooks.json.example) into `<project>/.muse/hooks.json
 
 ## 2. Consumer Meta Muse (iOS / Android / Desktop / Web / WhatsApp / AI Glasses / Muse Charm)
 
-Consumer Meta Muse runs inside Meta's cloud **Secure VM**, so it cannot launch a local STDIO process on your computer. Connect it to AnyLover's **Streamable HTTP MCP** endpoint (`POST /mcp`) instead.
+Consumer Meta Muse runs inside Meta's cloud **Secure VM**, so it cannot launch a local STDIO process on your computer. Connect it to AnyLover's **Streamable HTTP MCP** endpoint (`POST /mcp`) using either option below.
 
-### Step 1: Start AnyLover with auth and expose over HTTPS
+### Option 1 — Zero local setup: AnyLover Cloud MCP (Beta)
+
+1. Open `https://anylover-hub.cloud.run`, switch the Workbench to **Cloud MCP (Beta)**, and sign in with Google (no login wall on the homepage/Sandbox).
+2. Generate your Bearer token (`al_live_...`; only its SHA-256 hash is stored server-side) and save it in **Muse's Secure Credentials Store** — never paste raw tokens into chat.
+3. Paste [`consumer-muse-prompt.md`](consumer-muse-prompt.md) into Meta Muse with endpoint `https://anylover-hub.cloud.run/mcp` (it references the public guide at `https://anylover-hub.cloud.run/SKILL.md`).
+
+### Option 2 — Self-hosted on your own machine (`anylover serve`)
 
 Run the AnyLover HTTP API with a strong bearer token (never expose an unauthenticated API):
 
@@ -43,18 +49,18 @@ export ANYLOVER_API_TOKEN="$(openssl rand -hex 32)"
 anylover serve --host 127.0.0.1 --port 8765
 ```
 
-Expose `http://127.0.0.1:8765` over HTTPS using **Tailscale Funnel** or **Cloudflare Tunnel** (or a future hosted Remote MCP / Muse Connector Platform). Only share the HTTPS origin (`https://<your-anylover-host>/mcp`).
+Expose `http://127.0.0.1:8765` over HTTPS using **Tailscale Funnel** or **Cloudflare Tunnel**. Only share the HTTPS origin (`https://<your-anylover-host>/mcp`). Official **OAuth 2.1 / Muse Connector Platform directory listing** remains future roadmap work.
 
-Endpoint behavior:
+Endpoint behavior (both options):
 - `POST /mcp` — JSON-RPC 2.0 MCP requests (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`); notifications return `202 Accepted`.
 - `DELETE /mcp` — stateless session close (`204 No Content`).
 - `GET /mcp` — returns `405 Method Not Allowed` (`Allow: POST, DELETE`).
-- Auth — requires `Authorization: Bearer <ANYLOVER_API_TOKEN>`.
+- Auth — requires `Authorization: Bearer <token>`.
 
-### Step 2: Configure the Custom Connector in Meta Muse
+### Configure the Custom Connector in Meta Muse
 
-1. Store `ANYLOVER_API_TOKEN` inside **Muse's Secure Credentials Store** — never paste raw API tokens into chat messages or memory content (AnyLover's Secret Guard also rejects tokens).
-2. Paste the prompt from [`consumer-muse-prompt.md`](consumer-muse-prompt.md) into Meta Muse (replacing `<your-anylover-host>` with your tunnel hostname). It references the public machine-readable guide at `https://anylover-hub.cloud.run/SKILL.md`.
+1. Store your token inside **Muse's Secure Credentials Store** — never paste raw API tokens into chat messages or memory content (AnyLover's Secret Guard also rejects tokens).
+2. Paste the prompt from [`consumer-muse-prompt.md`](consumer-muse-prompt.md) into Meta Muse (using `https://anylover-hub.cloud.run/mcp` for Option 1, or `https://<your-anylover-host>/mcp` for Option 2). It references the public machine-readable guide at `https://anylover-hub.cloud.run/SKILL.md`.
 
 ### Step 3: Scope isolation (especially Muse Network)
 

@@ -99,9 +99,12 @@ bash install.sh --dry-run --agent all
 AnyLover 支持两类 Muse 入口，详见 [`muse/`](muse/README.md)：
 
 - **Muse Code CLI（`muse`）**：`npx skills add zifacorp/anylover --skill anylover-companion -g` 安装后会自动发现 `~/.agents/skills/anylover-companion`；可将 [`muse/settings.json.example`](muse/settings.json.example) 合并至 `~/.config/muse/settings.json`（支持本地 STDIO 或远程 Streamable HTTP `/mcp`），并将 [`muse/hooks.json.example`](muse/hooks.json.example) 放到 `<project>/.muse/hooks.json`。
-- **Consumer Meta Muse（手机 / 桌面 / Web / WhatsApp / AI 眼镜 / Muse Charm）**：运行在 Meta 云端 Secure VM，需通过 **Streamable HTTP MCP（`POST /mcp`）+ `ANYLOVER_API_TOKEN`**（配合 Tailscale Funnel 或 Cloudflare Tunnel 暴露 HTTPS）接入；Token 请保存在 Muse 的 Secure Credentials Store 中，切勿直接粘贴进聊天。引导提示词见 [`muse/consumer-muse-prompt.md`](muse/consumer-muse-prompt.md)（引用 `https://anylover-hub.cloud.run/SKILL.md`）。
+- **Consumer Meta Muse（手机 / 桌面 / Web / WhatsApp / AI 眼镜 / Muse Charm）**：运行在 Meta 云端 Secure VM，提供两种 Streamable HTTP MCP（`POST /mcp`）接入方式：
+  1. **Option 1（免本地部署，Cloud MCP Beta）**：前往 `https://anylover-hub.cloud.run` 获取个人 Bearer Token（仅保存 SHA-256 哈希），连接 `https://anylover-hub.cloud.run/mcp`；
+  2. **Option 2（自托管）**：运行 `anylover serve --host 127.0.0.1 --port 8765` + `ANYLOVER_API_TOKEN`（配合 Tailscale Funnel 或 Cloudflare Tunnel 暴露 HTTPS）。
+  Token 请保存在 Muse 的 Secure Credentials Store 中，切勿直接粘贴进聊天。引导提示词见 [`muse/consumer-muse-prompt.md`](muse/consumer-muse-prompt.md)（引用 `https://anylover-hub.cloud.run/SKILL.md`）。
 - **Muse Network 隔离**：跨用户多 Agent 协作时务必使用 `scope=group`，避免把 `personal` 记忆泄露到外部 Agent，同时保持 `boundary` 边界生效。
 
 ## ChatGPT Web
 
-不要尝试让 ChatGPT Web 连接电脑上的 STDIO 进程。它需要 M2 的远程 Streamable HTTP MCP gateway 和插件部署；当前仓库只提供本地运行时、插件骨架与远程 HTTP API 契约。
+不要尝试让 ChatGPT Web 连接电脑上的 STDIO 进程。当前仓库已实现无状态 Streamable HTTP `/mcp`（`anylover serve`）以及可选的托管 **Cloud MCP (Beta)**（`https://anylover-hub.cloud.run/mcp`），但**官方 OAuth 2.1 与 ChatGPT Web 插件目录上架**仍属于后续路线图工作。
