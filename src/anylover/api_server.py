@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -21,6 +22,9 @@ _PROPOSALS_PREFIX = "/v1/memories/proposals/"
 class AnyLoverHTTPServer(ThreadingHTTPServer):
     service: AnyLoverService
     api_token: str | None
+    # socketserver defaults to a backlog of 5, which resets bursts of
+    # concurrent clients before a handler thread can accept them.
+    request_queue_size = 128
 
 
 def build_server(
@@ -44,6 +48,42 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:  # noqa: N802
+        self._run_safely(self._handle_get)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._run_safely(self._handle_post)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._run_safely(self._handle_delete)
+
+    def _run_safely(self, handler: Any) -> None:
+        """Run a route handler; never drop the socket without a response.
+
+        Unexpected errors become a generic JSON 500 (no stack trace or
+        exception text is sent to the client) and the connection is closed,
+        because any unread request body would otherwise be parsed as the next
+        request on a keep-alive connection.
+        """
+        self._response_started = False
+        try:
+            handler()
+        except Exception as exc:  # noqa: BLE001 - last-resort safety net
+            print(
+                f"anylover API internal error: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            self.close_connection = True
+            if self._response_started:
+                return
+            try:
+                self._json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "internal_error"},
+                )
+            except Exception:  # noqa: BLE001 - client may already be gone
+                pass
+
+    def _handle_get(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/health":
             self._json(HTTPStatus.OK, {"status": "ok"})
@@ -104,7 +144,7 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
         except (KeyError, TypeError, ValueError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def _handle_post(self) -> None:
         if not self._authorized():
             return
         parsed = urlparse(self.path)
@@ -133,8 +173,6 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
                             },
                         )
                         return
-                    if str(exc) == "invalid request size":
-                        self.close_connection = True
                     raise
                 response = mcp_dispatch(payload, self.server.service)
                 if response is None:
@@ -244,7 +282,7 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
         except (KeyError, TypeError, ValueError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
-    def do_DELETE(self) -> None:  # noqa: N802
+    def _handle_delete(self) -> None:
         if not self._authorized():
             return
         parsed = urlparse(self.path)
@@ -309,11 +347,19 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
         if raw_length is None:
             if allow_empty:
                 return {}
+            # No length means we cannot know where the body ends.
+            self.close_connection = True
             raise ValueError("invalid request size")
-        content_length = int(raw_length)
+        try:
+            content_length = int(raw_length.strip())
+        except ValueError:
+            content_length = -1
         if content_length == 0 and allow_empty:
             return {}
         if content_length <= 0 or content_length > MAX_REQUEST_BYTES:
+            # The body is left unread; closing prevents its bytes from being
+            # parsed as the next request on a keep-alive connection.
+            self.close_connection = True
             raise ValueError("invalid request size")
         try:
             payload = json.loads(self.rfile.read(content_length))
@@ -333,6 +379,7 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
             "utf-8"
         )
+        self._response_started = True
         self.send_response(status.value)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -345,10 +392,13 @@ class AnyLoverRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _empty(self, status: HTTPStatus, *, send_content_length: bool) -> None:
+        self._response_started = True
         self.send_response(status.value)
         if send_content_length:
             self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
 
 

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import http.client
+import contextlib
+import io
 import json
+import socket
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from anylover.api_server import build_server
 from anylover.config import Settings
@@ -565,6 +569,248 @@ class APITest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+
+class APIRelay2HardeningTest(unittest.TestCase):
+    TOKEN = "relay2-token"
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        root = Path(self.tempdir.name)
+        self.service = AnyLoverService(
+            Settings(data_dir=root, db_path=root / "anylover.sqlite3")
+        )
+        self.service.ensure_default_companion()
+        self.server = build_server(self.service, port=0, api_token=self.TOKEN)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_port
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self.tempdir.cleanup()
+
+    def _conn(self) -> http.client.HTTPConnection:
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+
+    def _post(
+        self,
+        conn: http.client.HTTPConnection,
+        path: str,
+        payload: object,
+        *,
+        content_length: str | None = None,
+    ) -> tuple[http.client.HTTPResponse, bytes]:
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        conn.putrequest("POST", path)
+        conn.putheader("Authorization", f"Bearer {self.TOKEN}")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader(
+            "Content-Length", content_length if content_length is not None else str(len(raw))
+        )
+        # Send headers and body in one write so the server's buffered reader
+        # sees both (avoids a TCP RST race when it closes on a bad length).
+        conn.endheaders(message_body=raw or None)
+        resp = conn.getresponse()
+        return resp, resp.read()
+
+    def test_mcp_client_jsonrpc_response_returns_202(self) -> None:
+        conn = self._conn()
+        try:
+            resp, body = self._post(conn, "/mcp", {"jsonrpc": "2.0", "id": 5, "result": {}})
+            self.assertEqual(resp.status, 202)
+            self.assertEqual(body, b"")
+            resp, body = self._post(
+                conn,
+                "/mcp",
+                {"jsonrpc": "2.0", "id": 6, "error": {"code": -32000, "message": "x"}},
+            )
+            self.assertEqual(resp.status, 202)
+            # Connection stays usable afterwards.
+            resp, body = self._post(
+                conn, "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": None}
+            )
+            self.assertEqual(resp.status, 200)
+            result = json.loads(body)["result"]
+            self.assertIn(result["protocolVersion"], {"2025-06-18", "2025-03-26", "2024-11-05"})
+            resp, body = self._post(
+                conn,
+                "/mcp",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2099-01-01"},
+                },
+            )
+            self.assertNotEqual(json.loads(body)["result"]["protocolVersion"], "2099-01-01")
+            resp, body = self._post(
+                conn,
+                "/mcp",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "nope", "arguments": {}},
+                },
+            )
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.loads(body)["error"]["code"], -32602)
+        finally:
+            conn.close()
+
+    def _assert_closed_after_bad_length(self, path: str, content_length: str) -> None:
+        # The (unread) body bytes form a complete second HTTP request. If the
+        # server kept the connection alive it would parse and answer them.
+        smuggled = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n"
+        request = (
+            f"POST {path} HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {self.TOKEN}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {content_length}\r\n"
+            "\r\n"
+        ).encode() + smuggled
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(request)
+            received = b""
+            while True:
+                try:
+                    chunk = sock.recv(65536)
+                except ConnectionResetError:
+                    break
+                except socket.timeout:
+                    self.fail(f"server kept {path} connection open after bad Content-Length")
+                if not chunk:
+                    break
+                received += chunk
+        self.assertEqual(received.count(b"HTTP/1."), 1, received)
+        head, _, body = received.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 400"), head)
+        self.assertIn(b"connection: close", head.lower())
+        self.assertIn("invalid request size", json.loads(body)["error"])
+
+    def test_oversized_or_invalid_content_length_closes_connection_on_all_routes(self) -> None:
+        paths = [
+            "/v1/memories",
+            "/v1/memories/proposals",
+            "/v1/sessions",
+            "/v1/companion",
+            "/v1/memories/proposals/some-id/approve",
+            "/mcp",
+        ]
+        for path in paths:
+            for length in ("1000001", "abc", "-5"):
+                with self.subTest(path=path, length=length):
+                    self._assert_closed_after_bad_length(path, length)
+
+    def test_unexpected_exception_returns_generic_500_json(self) -> None:
+        def boom(**_: object) -> None:
+            raise RuntimeError("internal detail /secret/path")
+
+        stderr = io.StringIO()
+        conn = self._conn()
+        try:
+            with mock.patch.object(
+                self.service, "remember", side_effect=boom
+            ), contextlib.redirect_stderr(stderr):
+                resp, body = self._post(
+                    conn,
+                    "/v1/memories",
+                    {"content": "anything durable", "source_surface": "test"},
+                )
+            self.assertEqual(resp.status, 500)
+            self.assertEqual(json.loads(body), {"error": "internal_error"})
+            self.assertNotIn(b"secret", body)
+            self.assertNotIn(b"Traceback", body)
+            self.assertEqual(resp.headers.get("Connection", "").lower(), "close")
+        finally:
+            conn.close()
+
+        conn = self._conn()
+        try:
+            with mock.patch.object(
+                self.service, "list_memories", side_effect=RuntimeError("db exploded")
+            ), contextlib.redirect_stderr(stderr):
+                conn.request(
+                    "GET", "/v1/memories", headers={"Authorization": f"Bearer {self.TOKEN}"}
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+            self.assertEqual(resp.status, 500)
+            self.assertEqual(json.loads(body), {"error": "internal_error"})
+        finally:
+            conn.close()
+
+        conn = self._conn()
+        try:
+            with mock.patch.object(
+                self.service, "forget", side_effect=RuntimeError("db exploded")
+            ), contextlib.redirect_stderr(stderr):
+                conn.request(
+                    "DELETE",
+                    "/v1/memories/abc",
+                    headers={
+                        "Authorization": f"Bearer {self.TOKEN}",
+                        "X-AnyLover-Confirm": "DELETE",
+                    },
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+            self.assertEqual(resp.status, 500)
+            self.assertEqual(json.loads(body), {"error": "internal_error"})
+        finally:
+            conn.close()
+        # Only the exception type is logged; never its message.
+        self.assertIn("RuntimeError", stderr.getvalue())
+        self.assertNotIn("db exploded", stderr.getvalue())
+
+    def test_listen_backlog_absorbs_bursts(self) -> None:
+        # socketserver's default backlog of 5 reset bursts of concurrent clients.
+        self.assertGreaterEqual(self.server.request_queue_size, 64)
+
+    def test_concurrent_http_writes_never_drop_the_socket(self) -> None:
+        workers = 16
+        barrier = threading.Barrier(workers)
+        results: list[tuple[int, dict[str, object]]] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            conn = self._conn()
+            try:
+                barrier.wait(timeout=10)
+                resp, body = self._post(
+                    conn,
+                    "/v1/memories",
+                    {
+                        "content": "Concurrent HTTP oolong",
+                        "kind": "preference",
+                        "source_surface": "mobile",
+                    },
+                )
+                with lock:
+                    results.append((resp.status, json.loads(body)))
+            except BaseException as exc:  # noqa: BLE001
+                with lock:
+                    errors.append(exc)
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=worker) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertEqual([status for status, _ in results], [201] * workers)
+        ids = {payload["memory"]["id"] for _, payload in results}
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(
+            sum(1 for _, payload in results if not payload["deduplicated"]), 1
+        )
 
 
 if __name__ == "__main__":

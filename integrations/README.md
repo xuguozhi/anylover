@@ -83,6 +83,7 @@ bash install.sh --dry-run --agent all
   anylover export --target claude-memory --scope personal --output ~/.claude/MEMORY.md
   anylover export --target openclaw --scope personal --output ~/.openclaw/MEMORY.md
   ```
+  投影文件是明文、常被提交或共享：默认**不导出** `sensitive` 记忆（确需导出时显式加 `--include-sensitive`）；`--scope group` 时只导出 `group` / `global` 作用域的边界，个人边界不会写入群聊工作区文件。
 - **作用域隔离（`scope`）**：支持 `personal`、`work`、`coding`、`group`、`global`。请按场景隔离读写，切勿把 `personal` 记忆导出或混入 `group` 群聊工作区。
 - **记忆确认队列**：对于推断出的候选记忆，优先写入待审队列而非静默落库：
   ```bash

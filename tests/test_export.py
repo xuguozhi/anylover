@@ -5,6 +5,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import MagicMock
 
 from anylover.config import Settings
@@ -245,6 +246,132 @@ class ExportRenderTest(unittest.TestCase):
 
             refreshed = {m.id: m for m in service.list_memories(limit=50)}
             self.assertEqual(refreshed[m_coding.id].access_count, 0)
+
+
+class ExportPrivacyFilterTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        root = Path(self.tempdir.name)
+        self.service = AnyLoverService(
+            Settings(
+                data_dir=root,
+                db_path=root / "anylover.sqlite3",
+                allow_sensitive_memory=True,
+            )
+        )
+        self.service.ensure_default_companion()
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_sensitive_memories_excluded_by_default(self) -> None:
+        self.service.remember(
+            content="Takes medication for anxiety",
+            sensitivity="sensitive",
+            consent_basis="explicit",
+            source_surface="test",
+        )
+        self.service.remember(
+            content="Enjoys oolong tea", kind="preference", source_surface="test"
+        )
+        for target in VALID_TARGETS:
+            with self.subTest(target=target):
+                default = render_projection(self.service, target=target)
+                self.assertNotIn("medication", default)
+                self.assertIn("Enjoys oolong tea", default)
+                opted_in = render_projection(
+                    self.service, target=target, include_sensitive=True
+                )
+                self.assertIn("Takes medication for anxiety", opted_in)
+                self.assertIn("Enjoys oolong tea", opted_in)
+
+    def test_sensitive_boundary_excluded_by_default(self) -> None:
+        self.service.remember(
+            content="Never bring up my late father",
+            kind="boundary",
+            sensitivity="sensitive",
+            consent_basis="explicit",
+            source_surface="test",
+        )
+        rendered = render_projection(self.service, target="agents-md")
+        self.assertNotIn("late father", rendered)
+        self.assertNotIn("### User boundaries", rendered)
+
+    def test_group_scope_excludes_personal_boundaries(self) -> None:
+        self.service.remember(
+            content="Never mention my ex in any chat",
+            kind="boundary",
+            consent_basis="explicit",
+            source_surface="test",
+            scope="personal",
+        )
+        self.service.remember(
+            content="No profanity in the shared group",
+            kind="boundary",
+            consent_basis="explicit",
+            source_surface="test",
+            scope="group",
+        )
+        self.service.remember(
+            content="Always disclose being an AI",
+            kind="boundary",
+            consent_basis="explicit",
+            source_surface="test",
+            scope="global",
+        )
+        self.service.remember(
+            content="Work standup is at nine",
+            kind="boundary",
+            consent_basis="explicit",
+            source_surface="test",
+            scope="work",
+        )
+        self.service.remember(
+            content="Group trip planned for spring",
+            kind="event",
+            source_surface="test",
+            scope="group",
+        )
+        group = render_projection(self.service, target="openclaw", scope="group")
+        self.assertIn("No profanity in the shared group", group)
+        self.assertIn("Always disclose being an AI", group)
+        self.assertIn("Group trip planned for spring", group)
+        self.assertNotIn("Never mention my ex", group)
+        self.assertNotIn("Work standup", group)
+
+        # Non-group projections keep all personal boundaries (unchanged behaviour).
+        personal = render_projection(self.service, target="agents-md", scope="personal")
+        self.assertIn("Never mention my ex in any chat", personal)
+
+    def test_cli_export_include_sensitive_flag(self) -> None:
+        import contextlib
+        import io
+
+        from anylover import cli
+
+        self.service.remember(
+            content="Has a private health condition",
+            sensitivity="sensitive",
+            consent_basis="explicit",
+            source_surface="test",
+        )
+        env = {
+            "ANYLOVER_HOME": self.tempdir.name,
+            "ANYLOVER_DB": str(Path(self.tempdir.name) / "anylover.sqlite3"),
+            "ANYLOVER_ALLOW_SENSITIVE_MEMORY": "1",
+        }
+        with mock.patch.dict(os.environ, env):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["export", "--target", "agents-md"]), 0)
+            self.assertNotIn("private health condition", out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(
+                    cli.main(["export", "--target", "agents-md", "--include-sensitive"]),
+                    0,
+                )
+            self.assertIn("private health condition", out.getvalue())
 
 
 if __name__ == "__main__":

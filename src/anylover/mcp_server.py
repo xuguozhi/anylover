@@ -170,18 +170,41 @@ RESOURCES: list[dict[str, Any]] = [
 ]
 
 
-def dispatch(message: dict[str, Any], service: AnyLoverService) -> dict[str, Any] | None:
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-06-18", "2025-03-26", "2024-11-05")
+LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+_TOOL_NAMES = frozenset(tool["name"] for tool in TOOLS)
+
+
+def negotiate_protocol_version(requested: Any) -> str:
+    """Echo a supported client version, otherwise offer our latest one."""
+    if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS:
+        return requested
+    return LATEST_PROTOCOL_VERSION
+
+
+def dispatch(message: Any, service: AnyLoverService) -> dict[str, Any] | None:
+    if not isinstance(message, dict):
+        return _error(None, -32600, "Invalid Request")
     method = message.get("method")
     request_id = message.get("id")
+    if method is None and ("result" in message or "error" in message):
+        # A JSON-RPC response from the client (e.g. to a server request);
+        # nothing to answer. Streamable HTTP maps this to 202 Accepted.
+        return None
     if request_id is None:
         return None
+    if not isinstance(method, str):
+        return _error(request_id, -32600, "Invalid Request")
+    raw_params = message.get("params")
+    params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
     try:
         if method == "initialize":
-            requested = message.get("params", {}).get("protocolVersion", "2025-03-26")
             return _result(
                 request_id,
                 {
-                    "protocolVersion": requested,
+                    "protocolVersion": negotiate_protocol_version(
+                        params.get("protocolVersion")
+                    ),
                     "capabilities": {
                         "tools": {"listChanged": False},
                         "resources": {"listChanged": False},
@@ -195,9 +218,12 @@ def dispatch(message: dict[str, Any], service: AnyLoverService) -> dict[str, Any
         if method == "tools/list":
             return _result(request_id, {"tools": TOOLS})
         if method == "tools/call":
-            params = message.get("params") or {}
             tool_name = params.get("name")
+            if not isinstance(tool_name, str) or tool_name not in _TOOL_NAMES:
+                return _error(request_id, -32602, f"Unknown tool: {tool_name}")
             arguments = params.get("arguments") or {}
+            if not isinstance(arguments, dict):
+                return _error(request_id, -32602, "Tool arguments must be an object")
             payload = _call_tool(tool_name, arguments, service)
             return _result(
                 request_id,

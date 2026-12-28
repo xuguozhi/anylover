@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from anylover.models import MemoryKind, MemoryRecord
+from anylover.models import MemoryKind, MemoryRecord, Sensitivity
 
 if TYPE_CHECKING:
     from anylover.service import AnyLoverService
@@ -53,8 +53,15 @@ def render_projection(
     limit: int = 20,
     user_id: str | None = None,
     companion_id: str | None = None,
+    include_sensitive: bool = False,
 ) -> str:
-    """Render a budget-fitted Markdown projection wrapped in merge markers."""
+    """Render a budget-fitted Markdown projection wrapped in merge markers.
+
+    Projections are plaintext files that are often committed or shared, so
+    ``Sensitivity.SENSITIVE`` memories are excluded unless ``include_sensitive``
+    is set. For ``scope="group"`` only boundaries scoped ``group`` or
+    ``global`` are written, so personal boundaries never leak into shared files.
+    """
     if target not in VALID_TARGETS:
         expected = ", ".join(VALID_TARGETS)
         raise ValueError(f"Unsupported export target {target!r}; expected one of: {expected}")
@@ -71,6 +78,11 @@ def render_projection(
         scope=scope,
     )
     companion = bundle.companion
+    memories = [
+        memory
+        for memory in bundle.memories
+        if _projection_allows(memory, scope=scope, include_sensitive=include_sensitive)
+    ]
 
     heading = _TARGET_HEADINGS[target]
     scope_note = f" Scope: {_sanitize_line(scope)}." if scope else ""
@@ -93,7 +105,7 @@ def render_projection(
     ]
 
     grouped: dict[MemoryKind, list[MemoryRecord]] = {kind: [] for kind in _KIND_ORDER}
-    for memory in bundle.memories:
+    for memory in memories:
         grouped[memory.kind].append(memory)
 
     # Always prioritize boundaries, then other kinds in stable order.
@@ -154,6 +166,26 @@ def render_projection(
 
     lines.append(END_MARKER)
     return "\n".join(lines)
+
+
+_GROUP_BOUNDARY_SCOPES = frozenset({"group", "global"})
+
+
+def _projection_allows(
+    memory: MemoryRecord, *, scope: str | None, include_sensitive: bool
+) -> bool:
+    if memory.sensitivity is Sensitivity.SECRET:
+        return False
+    if memory.sensitivity is Sensitivity.SENSITIVE and not include_sensitive:
+        return False
+    if (
+        scope is not None
+        and scope.strip().casefold() == "group"
+        and memory.kind is MemoryKind.BOUNDARY
+        and memory.scope not in _GROUP_BOUNDARY_SCOPES
+    ):
+        return False
+    return True
 
 
 def write_projection_file(
