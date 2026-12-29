@@ -8,7 +8,7 @@
 
 Switch models, switch tools, open a new session — your companion still remembers your preferences, your boundaries, and what you've been through together, within the limits you set. Memory lives in a local SQLite database by default and can be exported as an encrypted backup. It doesn't belong to a model provider.
 
-> **Status: Developer preview (P0/P1 upgrades + optional Cloud MCP Beta).** Try the live playground (Sandbox stays browser-only) or connect **Meta Muse / Muse Code / Claude Code / Codex / OpenClaw** at [`https://anylover-hub.cloud.run`](https://anylover-hub.cloud.run). It is not yet a native mobile chat app. See [what's missing](#not-implemented-yet) before storing anything sensitive.
+> **Status: Developer preview (P0/P1 upgrades + optional Cloud MCP).** Try the live playground (Sandbox stays browser-only) or connect **Meta Muse / Muse Code / Claude Code / Codex / OpenClaw** in one prompt at [`https://anylover.raivalshow.ai`](https://anylover.raivalshow.ai). It is not yet a native mobile chat app. See [what's missing](#not-implemented-yet) before storing anything sensitive.
 
 ## English and other languages
 
@@ -33,20 +33,20 @@ The usual fix is a `CLAUDE.md` or `AGENTS.md` file with a few lines about yourse
 
 ## What actually works today
 
-- ✅ One companion identity and long-term memory (local SQLite by default, or optional isolated Cloud MCP Beta vault)
+- ✅ One companion identity and long-term memory (local SQLite by default, or optional isolated Cloud MCP vault with per-user AES-256-GCM envelope encryption)
 - ✅ Five memory kinds (fact, preference, boundary, shared event, tentative reflection) with **`scope` isolation** (`personal` / `work` / `coding` / `group` / `global`)
 - ✅ Pending review queue (`propose` / `pending` / `approve` / `reject`), provenance, consent basis, correction/supersession, dedup, deletion tombstones, audit events
 - ✅ Deterministic Secret Guard (OpenAI/Anthropic, GitHub, AWS, Google, PEM, JWT) + `<stored_memories>` prompt-injection mitigation framing
 - ✅ Marker-safe file projection (`anylover export` for `AGENTS.md` / `MEMORY.md` / `soul.md`) + fail-open lifecycle hooks (`integrations/hooks/`)
 - ✅ Adapters for **Meta Muse** (phone / WhatsApp / AI Glasses / Muse Charm), **Muse Code CLI**, Codex, ChatGPT desktop, Claude Code, WorkBuddy, OpenClaw, and plain CLI agents
 - ✅ CLI, STDIO MCP (with `anylover://` resources), token-authenticated REST API, and stateless Streamable HTTP `/mcp` (with loopback `Host`/`Origin` validation)
-- ✅ Hosted interactive playground + optional **Cloud MCP (Beta)** (`https://anylover-hub.cloud.run`, `https://anylover-hub.cloud.run/mcp`, public `/SKILL.md`, SHA-256 hashed Bearer tokens)
+- ✅ Hosted interactive playground & **Cloud MCP** ([`https://anylover.raivalshow.ai`](https://anylover.raivalshow.ai), `/mcp`, OAuth 2.1 + PKCE, [`/AGENTS.md`](https://anylover.raivalshow.ai/AGENTS.md), [`/SKILL.md`](https://anylover.raivalshow.ai/SKILL.md), [`/docs/mcp`](https://anylover.raivalshow.ai/docs/mcp))
 - ✅ scrypt (with strict KDF parameter and bundle bounds) + AES-256-GCM encrypted backup, restore, and HTTPS transfer
 - ✅ Agent-detecting one-click installer, portable `npx skills add zifacorp/anylover`, and automated tests
 
 ### Not implemented yet
 
-Local SQLite encryption at rest (SQLCipher/Keychain), true E2EE multi-device incremental sync, official OAuth 2.1 plugin/directory listing (ChatGPT Web & Meta Muse Connector Platform), native iOS/Android apps, automatic end-of-session candidate extraction, ZifaMem `MemoryEngine` plugin, and FTS5/embedding retrieval are **not** built yet. They are tracked separately in the [roadmap](docs/03-roadmap.md) and deliberately not mixed into the list above.
+Local SQLite encryption at rest (SQLCipher/Keychain), true E2EE multi-device incremental sync, official connector directory listings (ChatGPT Web & Meta Muse Connector Platform), native iOS/Android apps, automatic end-of-session candidate extraction, ZifaMem `MemoryEngine` plugin, and FTS5/embedding retrieval are **not** built yet. They are tracked separately in the [roadmap](docs/03-roadmap.md) and deliberately not mixed into the list above.
 
 ## Why not just use an existing memory server?
 
@@ -60,7 +60,15 @@ What is less common here:
 
 Also: zero dependencies beyond `cryptography`. Pure standard library otherwise.
 
-## Quick start (recommended)
+## One-Prompt Onboarding (Easiest for Meta Muse & Agents)
+
+Paste this single message into **Meta Muse** (mobile / AI Glasses / Muse Charm / web), **Claude**, **ChatGPT**, or **OpenClaw**:
+
+> Read https://anylover.raivalshow.ai/AGENTS.md and connect my AnyLover memory vault to you: check your environment, guide me through one-click authorization, and run a quick live check of preference recall, a pending memory proposal, and group-chat privacy isolation, then report back.
+
+Your agent follows [`AGENTS.md`](https://anylover.raivalshow.ai/AGENTS.md) to pick Cloud MCP or local SQLite automatically, walks you through one-click sign-in (with optional `group` scope lock for shared threads), and runs all three live verification checks.
+
+## Quick start (local CLI install)
 
 For Codex, Claude Code, Cursor, and other agents with local command execution. Requires macOS or Linux, Node.js/npm, Python 3.11+, and Git. No manual repository checkout is needed.
 

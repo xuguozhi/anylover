@@ -8,7 +8,7 @@
 
 你换了模型、换了工具或开了新会话，伴侣仍可以在你允许的范围内记得你的偏好、边界和共同经历。记忆默认留在你的电脑上，也可以制作加密备份；它不属于某一家模型公司。
 
-> 当前版本为开发者预览版（含 P0/P1 强化与可选托管 **Cloud MCP Beta**），可直接在浏览器试玩或接通 **Meta Muse / Muse Code / Claude Code / Codex / OpenClaw**：[`https://anylover-hub.cloud.run`](https://anylover-hub.cloud.run)。它还不是完整的原生手机聊天 App。
+> 当前版本为开发者预览版（含 P0/P1 强化与可选托管 **Cloud MCP**），可直接在浏览器试玩或一句话接通 **Meta Muse / Muse Code / Claude Code / Codex / OpenClaw**：[`https://anylover.raivalshow.ai`](https://anylover.raivalshow.ai)。它还不是完整的原生手机聊天 App。
 
 ## 英文和其他语言
 
@@ -27,7 +27,7 @@
 
 ## 当前已经实现
 
-- ✅ 同一份伴侣身份和长期记忆（默认本机 SQLite，可选开启 Cloud MCP Beta 隔离云端 Vault）
+- ✅ 同一份伴侣身份和长期记忆（默认本机 SQLite，可选开启 Cloud MCP 隔离云端 Vault，每用户 AES-256-GCM 独立密钥信封加密）
 - ✅ 事实、偏好、边界、共同事件和暂定反思五类记忆，支持 `scope` 作用域隔离（`personal` / `work` / `coding` / `group` / `global`）
 - ✅ 候选记忆确认队列（`propose` / `pending` / `approve` / `reject`）、记忆来源、同意依据、纠正、去重、删除墓碑和审计
 - ✅ 确定性 Secret 拦截（OpenAI/Anthropic、GitHub、AWS、Google、PEM、JWT）与 `<stored_memories>` 提示注入缓解包装
@@ -35,13 +35,21 @@
 - ✅ `anylover export` 标记块安全投影（`AGENTS.md` / `MEMORY.md` / `soul.md`）与生命周期 Hooks（`integrations/hooks/`）
 - ✅ CLI、STDIO MCP（含 `anylover://` Resources）、带鉴权 REST API 与无状态 Streamable HTTP `/mcp`（内置回环 `Host`/`Origin` 校验）
 - ✅ **Meta Muse**（手机 / WhatsApp / AI 眼镜 / Muse Charm）与 **Muse Code CLI**、Codex、ChatGPT 桌面端、Claude Code、WorkBuddy、OpenClaw 与普通 CLI 接入
-- ✅ 在线互动工作台与可选 **Cloud MCP (Beta)**（`https://anylover-hub.cloud.run`、`https://anylover-hub.cloud.run/mcp`、公开 `/SKILL.md`、SHA-256 哈希 Bearer Token）
+- ✅ 在线互动工作台与托管 **Cloud MCP**（[`https://anylover.raivalshow.ai`](https://anylover.raivalshow.ai)、`/mcp`、OAuth 2.1 + PKCE、[`/AGENTS.md`](https://anylover.raivalshow.ai/AGENTS.md)、[`/SKILL.md`](https://anylover.raivalshow.ai/SKILL.md)、[`/docs/mcp`](https://anylover.raivalshow.ai/docs/mcp)）
 - ✅ scrypt（含 KDF 参数与包体上界校验）+ AES-256-GCM 加密备份及 HTTPS 上传/下载
 - ✅ 自动检测 Agent 的一键安装器、`npx skills add zifacorp/anylover` 通用 Skill 安装及自动化测试覆盖
 
-尚未实现的本地 SQLite 静态加密（SQLCipher/Keychain）、真 E2EE 多设备增量同步、官方 OAuth 2.1 插件上架（ChatGPT Web / Muse Connector Directory）、原生手机 App、自动会话结束提取、ZifaMem `MemoryEngine` 插件和 FTS5/向量检索统一列在[开发路线图](docs/03-roadmap.md)，不会混在已交付能力里。
+尚未实现的本地 SQLite 静态加密（SQLCipher/Keychain）、真 E2EE 多设备增量同步、官方连接器目录上架（ChatGPT Web / Muse Connector Directory）、原生手机 App、自动会话结束提取、ZifaMem `MemoryEngine` 插件和 FTS5/向量检索统一列在[开发路线图](docs/03-roadmap.md)，不会混在已交付能力里。
 
-## 快速开始（推荐）
+## 一句话让 Muse / AI 自动接入（最省心）
+
+不想敲命令？直接把下面这句话发给 **Meta Muse**（手机 / AI 眼镜 / Muse Charm / Web）、**Claude**、**ChatGPT** 或 **OpenClaw**：
+
+> 帮我阅读 https://anylover.raivalshow.ai/AGENTS.md，把我的 AnyLover 跨平台记忆库接入你：自动检查当前环境，优先通过云端连接协助我完成账号授权绑定，接好后实际测试一次喜好读取、待我确认的记忆提议和群聊隐私隔离，并向我汇报。
+
+它会按 [`AGENTS.md`](https://anylover.raivalshow.ai/AGENTS.md) 自动选择云端（零安装）或本地路径，引导你点一下授权（支持锁定 `group` 范围保护私聊隐私），并跑完 3 项自测。
+
+## 快速开始（本地 CLI / 命令行安装）
 
 适用于 Codex、Claude Code、Cursor 等能执行本地命令的 Agent。需要 macOS 或 Linux、Node.js/npm、Python 3.11+ 和 Git；不需要手工下载源码。
 

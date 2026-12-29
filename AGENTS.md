@@ -4,6 +4,17 @@
 
 AnyLover owns companion identity, consent, provenance, memory, deletion, and backup. Model providers and agent surfaces are replaceable adapters.
 
+## One-Prompt Onboarding (Connecting AnyLover for a User)
+
+When a user asks you to connect AnyLover to **Meta Muse**, **Muse Code**, **Claude Code**, **Codex**, **ChatGPT**, **Claude.ai**, **OpenClaw**, or **WorkBuddy**, follow the live executable playbook:
+
+- **Live Playbook**: `https://anylover.raivalshow.ai/AGENTS.md`
+- **Cloud MCP (zero local setup)**: `https://anylover.raivalshow.ai/mcp` (OAuth 2.1 + PKCE `S256` with DCR, or static `al_live_...` Bearer token stored in the host's secure credentials store)
+- **Full Tool Docs**: `https://anylover.raivalshow.ai/docs/mcp` · **Skill**: `https://anylover.raivalshow.ai/SKILL.md`
+- **After connecting**, run the 3 live checks (`anylover_get_context` personal/coding, `anylover_propose_memory` pending review, and `anylover_get_context` `scope="group"` privacy isolation) and summarize in plain language.
+
+For contributor tasks inside this repository, use the commands below.
+
 ## Commands
 
 - User/Agent one-click install: `bash install.sh --agent auto`
